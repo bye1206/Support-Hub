@@ -94,8 +94,10 @@ def _row_item(row: Row) -> dict[str, Any]:
 
 
 def _selection(
-    window_from: datetime, window_to: datetime,
+    window_from: datetime | None,
+    window_to: datetime | None,
     cursor: tuple[datetime, uuid.UUID] | None,
+    ticket_id: uuid.UUID | None = None,
 ) -> Any:
     latest_snap = (
         select(
@@ -109,10 +111,13 @@ def _selection(
         .lateral()
     )
     sort_ts = func.coalesce(latest_snap.c.completed_at, Ticket.updated_at)
-    conditions: list[ColumnElement[bool]] = [
-        sort_ts >= window_from,
-        sort_ts < window_to,
-    ]
+    conditions: list[ColumnElement[bool]] = []
+    if window_from is not None:
+        conditions.append(sort_ts >= window_from)
+    if window_to is not None:
+        conditions.append(sort_ts < window_to)
+    if ticket_id is not None:
+        conditions.append(Ticket.id == ticket_id)
     if cursor is not None:
         conditions.append(
             tuple_(sort_ts, Ticket.id) > tuple_(cursor[0], cursor[1])
@@ -134,10 +139,14 @@ def _selection(
 
 
 async def _rows(
-    session: AsyncSession, window_from: datetime, window_to: datetime,
-    cursor: tuple[datetime, uuid.UUID] | None = None, limit: int | None = None,
+    session: AsyncSession,
+    window_from: datetime | None,
+    window_to: datetime | None,
+    cursor: tuple[datetime, uuid.UUID] | None = None,
+    limit: int | None = None,
+    ticket_id: uuid.UUID | None = None,
 ) -> list[Row]:
-    stmt = _selection(window_from, window_to, cursor)
+    stmt = _selection(window_from, window_to, cursor, ticket_id)
     if limit is not None:
         stmt = stmt.limit(limit + 1)
     return list((await session.execute(stmt)).all())
@@ -158,7 +167,18 @@ def decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
 
 
 class StatsExportRepository:
-    """Cursor-paged dialog statuses + period summary (tech doc v1.0 §3/§4)."""
+    """Cursor-paged dialog statuses + period summary (tech doc v1.0 §3/§4);
+    `snapshot_for_ticket` feeds the push delivery (v1.1 §6)."""
+
+    async def snapshot_for_ticket(
+        self, session: AsyncSession, ticket_id: uuid.UUID,
+    ) -> dict[str, Any] | None:
+        """Full snapshot item of one dialog (the same shape as a pull item)
+        or None when the ticket does not exist. Caller's transaction."""
+        rows = await _rows(session, None, None, ticket_id=ticket_id, limit=1)
+        if not rows:
+            return None
+        return _row_item(rows[0])
 
     async def dialog_statuses(
         self, session: AsyncSession, *, window_from: datetime, window_to: datetime,

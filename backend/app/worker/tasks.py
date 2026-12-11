@@ -69,6 +69,9 @@ def _outbox_handler(ctx: dict[str, Any]) -> RoutingOutboxHandler:
             async with _session_factory(ctx)() as session, session.begin():
                 await resolve_all_for_source(session, uuid.UUID(event.payload["source_event_id"]))
             return
+        if event.event_type == "stats.dialog_event":
+            await _deliver_stats_push(ctx, event)
+            return
         if event.event_type in {
             "message.created", "specialist.left", "note.created", "notifications.changed",
             "operator.changed", "operator.alert",
@@ -154,6 +157,37 @@ def _ai_gateway(ctx: dict[str, Any]) -> Any:
     ctx[_GATEWAY_KEY] = gateway
     ctx["_owns_ai_gateway"] = True
     return gateway
+
+
+async def _deliver_stats_push(ctx: dict[str, Any], event: OutboxEvent) -> None:
+    """Orchestrator push delivery (tech doc v1.1 §6, 2026-12-11): POST the
+    full dialog snapshot to the dashboard endpoint. 2xx = delivered;
+    anything else raises so the outbox retries with a growing pause.
+    Unconfigured = the event is consumed without delivery (the pull
+    endpoints remain the backfill path)."""
+    import httpx
+
+    settings = get_settings()
+    if not settings.stats_push_url or not settings.stats_push_token:
+        logger.warning(
+            "Stats push not configured; event %s dropped (backfill via pull API)",
+            event.id,
+        )
+        return
+    item = (event.payload or {}).get("item")
+    if not item:
+        logger.error("Stats push event %s has no snapshot payload", event.id)
+        return
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        response = await client.post(
+            settings.stats_push_url,
+            json=item,
+            headers={"Authorization": f"Bearer {settings.stats_push_token}"},
+        )
+    if not 200 <= response.status_code < 300:
+        raise RuntimeError(
+            f"Stats push failed: HTTP {response.status_code}: {response.text[:200]}"
+        )
 
 
 async def process_outbox(ctx: dict[str, Any], batch_size: int = 10) -> int:

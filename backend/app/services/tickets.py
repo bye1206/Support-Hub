@@ -53,6 +53,7 @@ from app.services.audit import AuditService
 from app.services.notifications import NotificationService, emit
 from app.services.outbox import OutboxService
 from app.services.sessions import SessionService
+from app.services.stats_push import emit_dialog_event
 from app.services.ticket_snapshots import TicketSnapshotService
 
 logger = logging.getLogger(__name__)
@@ -479,7 +480,8 @@ class TicketService:
         if ticket is None:
             raise StateConflict(f"Ticket {ticket_id} not found")
         target = TicketStatus(next_ticket_status(str(ticket.status), trigger))
-        if target != ticket.status:
+        changed = target != ticket.status
+        if changed:
             previous_status = str(ticket.status)
             deadline = ticket.sla_deadline
             terminal = target in (TicketStatus.RESOLVED, TicketStatus.CLOSED)
@@ -524,6 +526,10 @@ class TicketService:
             TicketTrigger.AI_AUTO_RESOLVED,
         ):
             await self._tickets.clear_sla(session, ticket_id, record=False)
+        # Orchestrator push (tech doc v1.1 §6): a status change of a dialog
+        # is one full-snapshot event; register in the same transaction.
+        if changed:
+            await emit_dialog_event(session, ticket_id)
         return ticket
 
     async def send_resolution_note(
@@ -1029,6 +1035,8 @@ class TicketService:
             await self._notify_assignment(session, ticket.conversation_id)
         if previous_assignee is not None and previous_assignee != assignee_id:
             await self._apply_pending(session, previous_assignee)
+        # Orchestrator push (tech doc v1.1 §6): operator changed.
+        await emit_dialog_event(session, ticket_id)
         return ticket, False
 
     async def _claim_from_ai(self, session: AsyncSession, ticket: Ticket) -> None:

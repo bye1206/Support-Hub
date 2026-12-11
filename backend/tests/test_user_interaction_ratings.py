@@ -154,7 +154,9 @@ async def test_all_scores_optional_comment_and_exact_replay(session_factory, api
         assert response.json()["already_resolved"] is True
     assert await counts(session_factory) == before == {
         "messages": 1, "audit_logs": 1, "ticket_status_history": 1,
-        "outbox_events": 2, "user_interaction_ratings": 1, "ticket_ratings": 0,
+        # 2 = rating request outbound + the workspace fan-out; the third is
+        # the orchestrator stats push snapshot (tech doc v1.1).
+        "outbox_events": 3, "user_interaction_ratings": 1, "ticket_ratings": 0,
     }
     assert redis.publish_event.await_count == 1
     async with session_factory() as session:
@@ -202,7 +204,9 @@ async def test_skip_compatible_verified_by_audit(session_factory, api, body):
     assert (await client.post(resolve_url(ticket), headers=headers(other_actor))).status_code == 409
     assert await counts(session_factory) == before
     assert before["user_interaction_ratings"] == 0
-    assert before["outbox_events"] == 1
+    # 1 = rating-request outbound, 2 = the orchestrator stats push snapshot
+    # of the closure (tech doc v1.1).
+    assert before["outbox_events"] == 2
 
 
 @pytest.mark.parametrize("comment,expected", [
@@ -474,7 +478,7 @@ async def test_concurrent_resolution_loser_and_verified_replay(
     total = await counts(session_factory)
     assert total["messages"] == total["audit_logs"] == total["ticket_status_history"] == 1
     assert total["user_interaction_ratings"] == int(score is not None)
-    assert total["outbox_events"] == 1 + int(score is not None)
+    assert total["outbox_events"] == 2 + int(score is not None)
     assert redis.publish_event.await_count == 1
 
 
@@ -552,7 +556,7 @@ async def test_workspace_outbox_retry_and_no_tag_leak(session_factory, monkeypat
     context = {"session_factory": session_factory}
     if failure != "missing":
         context["redis"] = SimpleNamespace(publish=publish)
-    assert await tasks.process_outbox(context) == 1
+    assert await tasks.process_outbox(context) == 2
     async with session_factory() as session:
         workspace = await session.scalar(
             select(OutboxEvent).where(OutboxEvent.event_type == "tickets.changed")

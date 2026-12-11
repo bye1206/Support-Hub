@@ -19,6 +19,7 @@ from app.models import AuditActorType, Message, Ticket, TicketRating, TicketStat
 from app.repositories.ratings import TicketRatingRepository
 from app.services.audit import AuditService
 from app.services.outbox import OutboxService
+from app.services.stats_push import emit_dialog_event
 from app.services.tickets import TicketService
 
 logger = logging.getLogger(__name__)
@@ -140,6 +141,9 @@ class RatingService:
         await self._notify_changed(
             session, rating, ticket.conversation_id, "rating.created"
         )
+        # Orchestrator push (tech doc v1.1 §6): a rating is a dialog
+        # state change (visible in the item payload).
+        await emit_dialog_event(session, ticket.id)
         return await self._send_bot_note(
             session, ticket.conversation_id, ask_review_text(rating.score)
         )

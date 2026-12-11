@@ -209,6 +209,13 @@ class Settings(BaseSettings):
     # token for GET /api/v1/integrations/stats/*. Issued outside email;
     # empty = the endpoints answer 401 (feature off).
     orchestrator_stats_token: str = ""
+    # Push of dialog status snapshots to the orchestrator dashboard (tech doc
+    # v1.1, 2026-12-11): the worker POSTs the full snapshot on every dialog
+    # state change; retries are the outbox mechanics. Empty URL/token =
+    # push disabled (events are consumed without delivery; backfill via the
+    # pull endpoints).
+    stats_push_url: str = ""
+    stats_push_token: str = ""
     tag_helped_button_base_url: str = Field(
         default="", validation_alias=AliasChoices("TAG_HELPED_BUTTON_BASE_URL")
     )
