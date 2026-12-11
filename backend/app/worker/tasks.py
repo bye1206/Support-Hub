@@ -9,6 +9,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -162,18 +163,15 @@ def _ai_gateway(ctx: dict[str, Any]) -> Any:
 async def _deliver_stats_push(ctx: dict[str, Any], event: OutboxEvent) -> None:
     """Orchestrator push delivery (tech doc v1.1 §6, 2026-12-11): POST the
     full dialog snapshot to the dashboard endpoint. 2xx = delivered;
-    anything else raises so the outbox retries with a growing pause.
-    Unconfigured = the event is consumed without delivery (the pull
-    endpoints remain the backfill path)."""
-    import httpx
-
+    anything else (including an unconfigured endpoint) raises so the event
+    stays in the outbox and is retried with a growing pause - nothing is
+    silently dropped."""
     settings = get_settings()
     if not settings.stats_push_url or not settings.stats_push_token:
-        logger.warning(
-            "Stats push not configured; event %s dropped (backfill via pull API)",
-            event.id,
+        raise RuntimeError(
+            "Stats push not configured (STATS_PUSH_URL/STATS_PUSH_TOKEN); "
+            f"event {event.id} kept in the outbox queue"
         )
-        return
     item = (event.payload or {}).get("item")
     if not item:
         logger.error("Stats push event %s has no snapshot payload", event.id)

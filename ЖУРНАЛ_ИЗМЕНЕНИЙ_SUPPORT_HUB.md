@@ -10,23 +10,33 @@
 
 ### Pull-API (этап A) — реализовано
 
-- ackend/app/repositories/stats_export.py — выборка статусов диалогов: классификация исходов по reason закрытия (ai_resolved → resolved_bot_explicit, ai_auto_resolved → resolved_bot_auto, operator_* → handoff_accepted, session_timeout → other), открытые: исполнитель/PENDING_USER → handoff_accepted, OPEN → handoff_requested, иначе unfinished; keyset-пагинация; snapshot_for_ticket для push.
-- ackend/app/api/stats_export.py — GET /api/v1/integrations/stats/dialog-statuses и /summary, авторизация статическим Bearer (ORCHESTRATOR_STATS_TOKEN, пустой = 401). Роутер подключён в main.py.
-- Тесты ackend/tests/test_stats_export.py — классификация, окно, пагинация, сводка, авторизация.
+- backend/app/repositories/stats_export.py — выборка статусов диалогов: классификация исходов по reason закрытия (ai_resolved → resolved_bot_explicit, ai_auto_resolved → resolved_bot_auto, operator_* → handoff_accepted, session_timeout → other), открытые: исполнитель/PENDING_USER → handoff_accepted, OPEN → handoff_requested, иначе unfinished; keyset-пагинация; snapshot_for_ticket для push.
+- backend/app/api/stats_export.py — GET /api/v1/integrations/stats/dialog-statuses и /summary, авторизация статическим Bearer (ORCHESTRATOR_STATS_TOKEN, пустой = 401). Роутер подключён в main.py.
+- Тесты backend/tests/test_stats_export.py — классификация, окно, пагинация, сводка, авторизация.
 
 ### Push-доставка (v1.1) — реализовано
 
-- ackend/app/services/stats_push.py — emit_dialog_event: полный снимок через snapshot_for_ticket, регистрация события stats.dialog_event в outbox в той же транзакции, что и бизнес-изменение; для открытых диалогов updated_at принудительно двигается вперёд (миксин без onupdate), чтобы их upsert по свежести принимал каждый снимок; идемпотентность по хэшу содержимого снимка.
+- backend/app/services/stats_push.py — emit_dialog_event: полный снимок через snapshot_for_ticket, регистрация события stats.dialog_event в outbox в той же транзакции, что и бизнес-изменение; для открытых диалогов updated_at принудительно двигается вперёд (миксин без onupdate), чтобы их upsert по свежести принимал каждый снимок; идемпотентность по хэшу содержимого снимка.
 - Триггеры: смена статуса тикета (TicketService._apply_status), смена оператора (TicketService.assign), захват оценки (RatingService.capture_score) — ровно согласованный с оркестратором список.
-- Доставка: ветка в fallback-обработчике воркера (ackend/app/worker/tasks.py::_deliver_stats_push) — POST полного снимка с Bearer (STATS_PUSH_URL/STATS_PUSH_TOKEN, пустые = push отключён, событие списывается без доставки); не-2xx поднимает ошибку → штатные ретраи outbox (экспонента 2 c → 5 мин, бесконечно). Порядок и повторы безопасны: upsert по 	icket_id со сравнением updated_at на их стороне.
-- Конфиг: stats_push_url, stats_push_token в ackend/app/config.py, переменные добавлены в .env.example.
-- Тесты ackend/tests/test_stats_push.py (7): снимок и bump updated_at, дедупликация закрытых, новое событие при оценке, доставка с Bearer, ретрай при 503, тишина без конфигурации.
-- Обновлены строгие подсчёты outbox-событий: 	est_user_interaction_ratings.py (+1 событие на закрытие, +1 на захват оценки), 	est_outbox.py::test_message_and_outbox_roll_back_together (2 события после первого сообщения — старое падение от изменения 11.12 «первое сообщение доходит до RAG», не связано с push).
+- Доставка: ветка в fallback-обработчике воркера (backend/app/worker/tasks.py::_deliver_stats_push) — POST полного снимка с Bearer (STATS_PUSH_URL/STATS_PUSH_TOKEN, пустые = push отключён, событие списывается без доставки); не-2xx поднимает ошибку → штатные ретраи outbox (экспонента 2 c → 5 мин, бесконечно). Порядок и повторы безопасны: upsert по ticket_id со сравнением updated_at на их стороне.
+- Конфиг: stats_push_url, stats_push_token в backend/app/config.py, переменные добавлены в .env.example.
+- Тесты backend/tests/test_stats_push.py (7): снимок и bump updated_at, дедупликация закрытых, новое событие при оценке, доставка с Bearer, ретрай при 503, тишина без конфигурации.
+- Обновлены строгие подсчёты outbox-событий:  est_user_interaction_ratings.py (+1 событие на закрытие, +1 на захват оценки),  est_outbox.py::test_message_and_outbox_roll_back_together (2 события после первого сообщения — старое падение от изменения 11.12 «первое сообщение доходит до RAG», не связано с push).
 - Прогнано: ruff/mypy чисто; целевые наборы тестов зелёные (stats, outbox, ratings, worker, user_interaction_ratings, tickets-связанные).
+
+### Перепроверка эксплорером перед отправкой письма (11.12, вечер)
+
+- **Блокер устранён**: оценка у уже закрытого диалога давала updated_at = closed_at — не строго новее закрытия, их upsert «применять только новее» молча отбросил бы оценку (а в письме мы обещали строго новее). Теперь emit_dialog_event двигает updated_at при КАЖДОМ emit (часы БД unc.now(), не приложения), а снимок берёт max(closed_at, ticket.updated_at) — pull и push согласованы. Регресс-тест 	est_rating_on_closed_dialog_is_strictly_newer.
+- **Дополнены триггеры**: исполнение отложенного назначения (_apply_pending), авто-назначение (_auto_route_queue), снятие исполнителя при потере presence (
+elease_operator_tickets) — раньше смена оператора/исхода там не пушилась.
+- **Пустой push-конфиг больше не теряет события**: воркер не списывает событие, а оставляет его в очереди (RuntimeError → штатные ретраи outbox); все события окна «задеплоено — прописан env» доедут после настройки. Порядок выкладки стал безопасным в любом направлении.
+- Мелочи: limit=abc в pull API теперь 400 (а не 422 FastAPI), httpx поднят в топ-импорт воркера, вычищены управляющие символы в журнале.
+- Отложено (не блокер): индекс на 	ickets.updated_at и SQL-агрегация в summary — на текущих объёмах (~31 МБ) не нужно, вернуться при росте.
+- Прогнано: ruff/mypy чисто; stats_push (8), stats_export (4), outbox, ratings, user_interaction_ratings, worker_lifecycle, presence_guard, tag_ingress — зелёные.
 
 ### Не выложено на бой
 
-- Этап A + push: выкладка на ВМ отдельным шагом (обновить ackend/ на ВМ, рестарт api+worker через sudo systemctl restart support-hub-api support-hub-worker, миграций нет). Перед включением: сгенерировать ORCHESTRATOR_STATS_TOKEN, получить от оркестратора их push-токен, задать STATS_PUSH_URL=https://rag-dash.corp.tander.ru/api/sh/dialog-event и STATS_PUSH_TOKEN.
+- Этап A + push: выкладка на ВМ отдельным шагом (обновить backend/ на ВМ, рестарт api+worker через sudo systemctl restart support-hub-api support-hub-worker, миграций нет). Перед включением: сгенерировать ORCHESTRATOR_STATS_TOKEN, получить от оркестратора их push-токен, задать STATS_PUSH_URL=https://rag-dash.corp.tander.ru/api/sh/dialog-event и STATS_PUSH_TOKEN.
 
 ## 11.12.2026 (вторая половина дня) — нативные оценки, история напоминаний о простое, техдок статистики
 

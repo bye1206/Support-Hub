@@ -77,12 +77,18 @@ def _operator_block(operator: Operator | None) -> dict[str, str | None] | None:
 
 def _row_item(row: Row) -> dict[str, Any]:
     ticket, conversation, user, closed_at, snap_reason, operator, rating, sort_ts = row
+    # updated_at is the time of the last VISIBLE change (status/operator/
+    # rating). For a closed dialog the closure stamp dominates unless the
+    # ticket row was touched later (e.g. a rating pushed onto it by
+    # stats_push) — the receiver's upsert requires a strictly newer
+    # updated_at for every snapshot.
+    stamps = [ts for ts in (closed_at, ticket.updated_at) if ts is not None]
     return {
         "conversation_id": conversation.ai_chat_id,
         "ticket_id": str(ticket.id),
         "outcome": _classify(ticket, snap_reason),
         "closed_at": _iso(closed_at),
-        "updated_at": _iso(sort_ts),
+        "updated_at": _iso(max(stamps) if stamps else sort_ts),
         "user": _user_block(user),
         "operator": _operator_block(operator),
         "rating": (

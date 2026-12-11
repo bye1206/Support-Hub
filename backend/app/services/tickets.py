@@ -1107,6 +1107,10 @@ class TicketService:
                     previous_pending=operator_id,
                 )
                 await self._notify_assignment(session, pending.conversation_id)
+                # Orchestrator push (tech doc v1.1 §6): deferred assignment
+                # landed - operator changed without a status change.
+                await session.refresh(pending)
+                await emit_dialog_event(session, pending.id)
                 load += int(consumes_slot)
 
     @routing_transaction(owns_transaction=True)
@@ -1145,6 +1149,11 @@ class TicketService:
                     session, ticket, recipient_id=operator_id, kind="ticket.unassigned",
                     source_key=f"ticket.unassigned:{event.id}",
                 )
+                # Orchestrator push (tech doc v1.1 §6): unassign changes both
+                # the operator and the outcome (handoff_accepted ->
+                # handoff_requested).
+                await session.refresh(ticket)
+                await emit_dialog_event(session, ticket.id)
                 released += 1
         await self._clear_pending_for(session, operator_id)
         await self._auto_route_queue(session)
@@ -1250,6 +1259,10 @@ class TicketService:
                 previous_pending=ticket.pending_assignee_id,
             )
             await self._notify_assignment(session, ticket.conversation_id)
+            # Orchestrator push (tech doc v1.1 §6): auto-assignment changed
+            # the operator (and possibly the status via _claim_from_ai).
+            await session.refresh(ticket)
+            await emit_dialog_event(session, ticket.id)
             assigned += 1
             load += 1
             if load < profiles[operator_id].max_active_tickets:

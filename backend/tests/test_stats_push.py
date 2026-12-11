@@ -1,8 +1,10 @@
 """Push of dialog status snapshots to the orchestrator dashboard (tech doc
-v1.1 В§6, 2026-12-11): emission hooks register a full-snapshot outbox event
-in the caller's transaction (with an updated_at bump for open tickets, so
-their recency-based upsert accepts the change); the worker delivers it by
-POST and retries non-2xx through the outbox backoff.
+v1.1 §6, 2026-12-11): emission hooks register a full-snapshot outbox event
+in the caller's transaction; every emission bumps Ticket.updated_at (DB
+clock) so each snapshot is strictly newer than the previous one for the
+same dialog — their recency-based upsert never drops a change; the worker
+delivers by POST and retries non-2xx/network errors through the outbox
+backoff; an unconfigured endpoint keeps events queued instead of dropping.
 """
 
 import asyncio
@@ -119,20 +121,31 @@ def test_emit_open_dialog_registers_snapshot_and_bumps_updated_at() -> None:
     assert item["outcome"] == "unfinished"
     assert item["closed_at"] is None
     assert item["user"]["email"] == "asmirnova@corp.test"
-    # The bumped updated_at is strictly newer than the creation stamp, so
-    # their updated_at-recency upsert accepts the snapshot.
-    assert item["updated_at"] > AT.isoformat()
+    # The bump is real (DB row) and the snapshot carries it, so their
+    # updated_at-recency upsert accepts the snapshot.
+    row_updated_at = run_read(lambda s: s.get(Ticket, ticket.id)).updated_at
+    assert row_updated_at > AT
+    assert item["updated_at"] == row_updated_at.isoformat()
 
 
-def test_emit_dedupes_identical_terminal_snapshot() -> None:
+def test_emit_always_bumps_even_terminal_ticket() -> None:
+    """A closed dialog re-emitted without changes still gets a strictly
+    newer updated_at (the DB row is bumped); this is what keeps their
+    recency-based upsert monotonic."""
     ticket_id = run_tx(_seed_closed)
     run_tx(lambda s: emit_dialog_event(s, ticket_id))
-    # A terminal ticket is not bumped: the same snapshot emits nothing new.
-    run_tx(lambda s: emit_dialog_event(s, ticket_id))
-    assert len(outbox_events()) == 1
+    row = run_read(lambda s: s.get(Ticket, ticket_id))
+    assert row.updated_at > AT
+    item = outbox_events()[0].payload["item"]
+    assert item["updated_at"] == row.updated_at.isoformat()
+    assert item["closed_at"] == AT.isoformat()
 
 
-def test_rating_change_produces_new_event() -> None:
+def test_rating_on_closed_dialog_is_strictly_newer() -> None:
+    """Regression (tech doc v1.1 §6): the closure snapshot carries
+    updated_at = closed_at; a rating added later must produce a snapshot
+    with a STRICTLY newer updated_at, otherwise the receiver's
+    "apply only if newer" upsert silently drops the rating."""
     ticket_id = run_tx(_seed_closed)
     run_tx(lambda s: emit_dialog_event(s, ticket_id))
 
@@ -143,10 +156,15 @@ def test_rating_change_produces_new_event() -> None:
     run_tx(add_rating)
     events = outbox_events()
     assert len(events) == 2
-    assert events[0].payload["item"]["rating"] is None
-    rating = events[1].payload["item"]["rating"]
+    first = events[0].payload["item"]
+    second = events[1].payload["item"]
+    assert first["rating"] is None
+    assert first["updated_at"] > AT.isoformat()
+    rating = second["rating"]
     assert rating["score"] == 5
     assert rating["created_at"] is not None
+    assert second["closed_at"] == AT.isoformat()
+    assert second["updated_at"] > first["updated_at"]
 
 
 def test_snapshot_for_ticket_matches_item() -> None:
@@ -230,12 +248,25 @@ def test_push_delivery_retry_on_error(push_env) -> None:
         asyncio.run(_deliver_stats_push({}, _stats_event()))
 
 
-def test_push_delivery_without_config_is_silent(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_push_delivery_without_config_keeps_event_queued(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("STATS_PUSH_URL", "")
     monkeypatch.setattr("httpx.AsyncClient", _FakeClient)
     get_settings.cache_clear()
     try:
-        asyncio.run(_deliver_stats_push({}, _stats_event()))
+        with pytest.raises(RuntimeError, match="not configured"):
+            asyncio.run(_deliver_stats_push({}, _stats_event()))
     finally:
         get_settings.cache_clear()
     assert _FakeClient.calls == 0
+
+
+def test_push_delivery_network_error_retries(push_env) -> None:
+    class _BrokenClient(_FakeClient):
+        async def post(self, url, *, json, headers):  # type: ignore[no-untyped-def]
+            raise ConnectionError("peer unreachable")
+
+    import httpx as httpx_module
+
+    httpx_module.AsyncClient = _BrokenClient  # type: ignore[misc]
+    with pytest.raises(ConnectionError):
+        asyncio.run(_deliver_stats_push({}, _stats_event()))

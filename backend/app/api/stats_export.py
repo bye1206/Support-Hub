@@ -78,20 +78,28 @@ async def dialog_statuses(
     from_dt: Annotated[str, Query(alias="from")],
     to_dt: Annotated[str, Query(alias="to")],
     authorization: Annotated[str | None, Header()] = None,
-    limit: int = DEFAULT_LIMIT,
+    limit: str = str(DEFAULT_LIMIT),
     cursor: str = "",
 ) -> DialogStatusesPage:
     """Paged dialog outcomes for the window [from, to) (tech doc §3)."""
     _require_stats_token(authorization)
     window_from = _parse_bound(from_dt, "from")
     window_to = _parse_bound(to_dt, "to")
+    try:
+        limit_value = int(limit)
+    except ValueError as exc:
+        raise ApiError(
+            code="REQUEST_INVALID",
+            message="Query parameter 'limit' must be an integer",
+            status_code=400,
+        ) from exc
     if window_from >= window_to:
         raise ApiError(
             code="REQUEST_INVALID",
             message="'from' must be earlier than 'to'",
             status_code=400,
         )
-    if not 1 <= limit <= MAX_LIMIT:
+    if not 1 <= limit_value <= MAX_LIMIT:
         raise ApiError(
             code="REQUEST_INVALID",
             message=f"'limit' must be between 1 and {MAX_LIMIT}",
@@ -102,7 +110,7 @@ async def dialog_statuses(
     async with deps.db.session_factory() as session:
         items, next_cursor = await StatsExportRepository().dialog_statuses(
             session, window_from=window_from, window_to=window_to,
-            limit=limit, cursor=page_cursor,
+            limit=limit_value, cursor=page_cursor,
         )
     return DialogStatusesPage(items=items, next_cursor=next_cursor)
 

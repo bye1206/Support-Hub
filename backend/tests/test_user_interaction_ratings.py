@@ -556,8 +556,16 @@ async def test_workspace_outbox_retry_and_no_tag_leak(session_factory, monkeypat
     context = {"session_factory": session_factory}
     if failure != "missing":
         context["redis"] = SimpleNamespace(publish=publish)
-    assert await tasks.process_outbox(context) == 2
+    # Dispatched = 1 (the rating-request outbound). The stats push event
+    # fails to deliver (no STATS_PUSH_URL in the test env) and stays in the
+    # queue for retries; the workspace event fails on the redis mock below.
+    assert await tasks.process_outbox(context) == 1
     async with session_factory() as session:
+        stats_event = await session.scalar(
+            select(OutboxEvent).where(OutboxEvent.event_type == "stats.dialog_event")
+        )
+        assert stats_event is not None
+        assert stats_event.status != OutboxStatus.PROCESSED
         workspace = await session.scalar(
             select(OutboxEvent).where(OutboxEvent.event_type == "tickets.changed")
         )
