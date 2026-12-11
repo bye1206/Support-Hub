@@ -100,8 +100,12 @@ async def test_incoming_alerts_use_personal_db_audience_and_no_pii(
             assert event.payload == payload(operator_id, alert_id, "message.received", ticket)
             assert event.idempotency_key == f"operator.alert:{alert_id}"
             assert event.aggregate_type == "operator" and event.aggregate_id == operator_id
+        # Since 2026-12-11 the FIRST message also reaches the RAG stage, so
+        # the fixture's greeting-stage message has its own user_received
+        # event; scope the legacy check to THIS message.
         legacy = (await session.scalars(select(OutboxEvent).where(
             OutboxEvent.event_type == "message.user_received",
+            OutboxEvent.aggregate_id == result.message.id,
         ))).one()
         assert legacy.payload == {
             "message_id": str(result.message.id), "conversation_id": str(ticket.conversation_id),
@@ -263,6 +267,11 @@ async def test_alert_failure_rolls_back_incoming_message_and_legacy_event(
 ) -> None:
     async with session_factory() as session:
         before = await session.scalar(select(func.count()).select_from(Message))
+        baseline_events = await session.scalar(
+            select(func.count()).select_from(OutboxEvent).where(
+                OutboxEvent.event_type == "message.user_received",
+            )
+        )
         await session.rollback()
         monkeypatch.setattr(
             "app.services.messages.emit_operator_alert",
@@ -272,9 +281,12 @@ async def test_alert_failure_rolls_back_incoming_message_and_legacy_event(
             await MessageService().handle_incoming_user_message(session, **ingress())
         assert await session.scalar(select(func.count()).select_from(Message)) == before
         assert await alerts(session) == []
+        # The fixture's greeting-stage message has its own user_received event
+        # (first message reaches the RAG stage since 2026-12-11); the failed
+        # ingestion must not add another one.
         assert await session.scalar(select(func.count()).select_from(OutboxEvent).where(
             OutboxEvent.event_type == "message.user_received",
-        )) == 0
+        )) == baseline_events
 
 
 @pytest.mark.parametrize("dev", [False, True])

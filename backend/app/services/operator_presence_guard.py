@@ -176,6 +176,16 @@ async def sweep(factory: Any, redis: Any) -> int:
                     reason = overdue(last, disconnected, count, now)
                     if reason is None:
                         if warning:
+                            # Owner request (2026-12-11): keep a durable record of
+                            # who was shown the 30-minute idle warning ("боец, ты
+                            # там уснул?") — Redis state is ephemeral, the audit
+                            # register is the history. One entry per warning flip.
+                            await AuditService().log(
+                                session, actor_type=AuditActorType.OPERATOR,
+                                action="operator.idle_warning", entity_type="operator",
+                                entity_id=operator_id, actor_id=operator_id,
+                                details={"idle_seconds": now - last},
+                            )
                             try:
                                 await redis.publish_event(json.dumps({
                                     "type": "operator.idle_warning",

@@ -200,13 +200,10 @@ class Settings(BaseSettings):
     # (set ldap_ca_cert_file to enforce CERT_REQUIRED).
     ldap_tls_verify: bool = False
     ldap_ca_cert_file: str = ""
-    # Owner (2026-11-25): the rating-button integration URL. Mattermost's
-    # server calls it on click; the Tag team's proven setup routes clicks
-    # through THEIR public-HTTPS endpoint (our internal IP is blocked by
-    # Mattermost's untrusted-connection protection). Set it to the
-    # orchestrator's rating webhook (with its secret in the query) and the
-    # orchestrator relays the click to our /api/v1/integrations/tag/rating.
-    # Empty = direct buttons at app_base_url (needs the whitelist above).
+    # DEPRECATED (stage B, 2026-12-11): rating buttons are native now — the
+    # URL is built from tag_helped_button_base_url with an HMAC signature,
+    # and /rating accepts the signature. This field is kept only so old
+    # .env files do not break; it is no longer read by the code.
     tag_rating_button_url: str = ""
     tag_helped_button_base_url: str = Field(
         default="", validation_alias=AliasChoices("TAG_HELPED_BUTTON_BASE_URL")

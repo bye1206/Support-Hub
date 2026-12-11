@@ -151,22 +151,23 @@ class TagDirectSender:
                 if actions:
                     body["props"]["attachments"] = [{"actions": actions}]
             # Owner request (2026-11-19): the closure note carries five
-            # interactive rating buttons (1..5); Mattermost calls the
-            # integration URL with the button context. Owner (2026-11-25):
-            # the Tag team's recommended setup routes clicks through THEIR
-            # working rating endpoint (public HTTPS, trusted cert — direct
-            # calls to our internal IP are blocked by Mattermost), so the
-            # button URL is overridable via TAG_RATING_BUTTON_URL; the
-            # context format (ticket_id + score) stays ours either way.
+            # interactive rating buttons (1..5); Mattermost (the Tag server)
+            # calls the integration URL with the button context.
+            # Stage B (2026-12-11, owner request): NATIVE clicks — the URL
+            # points at OUR public HTTPS domain with an HMAC signature over
+            # the ticket id; the orchestrator relay (TAG_RATING_BUTTON_URL)
+            # and the token-in-query fallback are retired. Same scheme as
+            # the helped Yes/No buttons.
             if payload.get("rating_request"):
-                from app.config import get_settings
+                from app.services.helped_buttons import sign_rating_offer
 
-                settings = get_settings()
-                rating_url = settings.tag_rating_button_url or (
-                    f"{settings.app_base_url.rstrip('/')}/api/v1/integrations/"
-                    f"tag/rating?token={settings.bot_webhook_token}"
-                )
+                settings = self._settings
+                base = settings.tag_helped_button_base_url or settings.app_base_url
                 ticket_id = str(payload.get("ticket_id", ""))
+                rating_url = (
+                    f"{base.rstrip('/')}/api/v1/integrations/tag/rating"
+                    f"?signature={sign_rating_offer(ticket_id, settings.bot_webhook_token)}"
+                )
                 body["props"]["attachments"] = [
                     {
                         "text": RATING_PROMPT_TEXT,

@@ -26,7 +26,12 @@ from app.models import (
     Ticket,
     TicketStatus,
 )
-from app.services.helped_buttons import record_offer_post, register_offer, sign_helped_offer
+from app.services.helped_buttons import (
+    record_offer_post,
+    register_offer,
+    sign_helped_offer,
+    sign_rating_offer,
+)
 from app.services.messages import MessageService
 from tests.conftest import TEST_DB_URL
 from tests.fakes import FakeProbe
@@ -293,6 +298,69 @@ def test_wrong_token_is_unauthorized(client: TestClient) -> None:
         "/api/v1/integrations/tag/messages", json=payload(), headers=headers("nope")
     )
     assert response.status_code == 401
+
+
+def test_rating_click_accepts_native_signature_and_relay_token(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stage B (2026-12-11): native HMAC-signed clicks work, the orchestrator
+    relay token keeps working during the transition, nothing else does."""
+    import uuid
+
+    incoming = client.post(
+        "/api/v1/integrations/tag/messages", json=payload(file_ids=[]), headers=headers()
+    )
+    assert incoming.status_code == 200
+    ticket_id = incoming.json()["ticket_id"]
+
+    thanks: list[tuple[str, str]] = []
+
+    async def replace(_self, post: str, text: str) -> None:
+        thanks.append((post, text))
+
+    async def close(_self) -> None:
+        pass
+
+    monkeypatch.setattr("app.api.tag_ingress.TagDirectSender.replace_post_card", replace)
+    monkeypatch.setattr("app.api.tag_ingress.TagDirectSender.aclose", close)
+
+    click = {
+        "context": {"ticket_id": ticket_id, "score": 5},
+        "user_id": "tag-user-9",
+        "channel_id": "chan-1",
+        "post_id": "post-100",
+    }
+    url = "/api/v1/integrations/tag/rating?signature=" + sign_rating_offer(ticket_id, TOKEN)
+    assert client.post("/api/v1/integrations/tag/rating", json=click).status_code == 401
+    assert client.post(
+        "/api/v1/integrations/tag/rating?signature=wrong", json=click
+    ).status_code == 401
+    assert client.post(url, json=click).status_code == 200
+    # Transitional: a card published before the switch still clicks via the relay.
+    assert client.post(
+        "/api/v1/integrations/tag/rating?token=" + TOKEN, json=click
+    ).status_code == 200
+    # Both clicks replace the card with the thank-you note (best effort).
+    note = ("post-100", "Спасибо за оценку 5/5!")
+    assert thanks == [note, note]
+
+    async def check() -> None:
+        from app.models import TicketRating
+
+        engine = create_async_engine(TEST_DB_URL)
+        try:
+            async with async_sessionmaker(engine)() as session:
+                rating = await session.scalar(
+                    select(TicketRating).where(
+                        TicketRating.ticket_id == uuid.UUID(ticket_id)
+                    )
+                )
+                assert rating is not None
+                assert rating.score == 5
+        finally:
+            await engine.dispose()
+
+    asyncio.run(check())
 
 
 def test_happy_path_creates_full_chain(client: TestClient) -> None:

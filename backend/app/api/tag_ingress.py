@@ -24,7 +24,11 @@ from app.integrations.tag.schemas import TagMessageIn
 from app.repositories.attachments import AttachmentRepository
 from app.repositories.channels import ChannelRepository
 from app.repositories.tickets import TicketRepository
-from app.services.helped_buttons import consume_offer, sign_helped_offer
+from app.services.helped_buttons import (
+    consume_offer,
+    sign_helped_offer,
+    sign_rating_offer,
+)
 from app.services.messages import IncomingFile, MessageService
 from app.services.ratings import RatingService
 
@@ -282,25 +286,21 @@ class RatingButtonContext(BaseModel):
 async def rating_button(
     request: Request,
     token: str = "",
+    signature: str = "",
     authorization: Annotated[str | None, Header()] = None,
 ) -> dict:
     """Mattermost interactive-button callback (owner request, 2026-11-19).
 
     The five buttons (1..5) on the closure note post here with the button
-    context. Auth mirrors the attachment download: shared secret as a
-    query param or Bearer. The thanks / review-request note is delivered
-    through our own outbox pipeline, so the response body stays empty.
+    context. The thanks / review-request note is delivered through our own
+    outbox pipeline, so the response body stays empty.
+
+    Stage B (2026-12-11, owner request): native clicks from the Tag server
+    are authorized by an HMAC signature over the ticket id (no secrets in
+    the URL, same scheme as /helped). The relay token stays accepted during
+    the transition — cards published before the switch still click through
+    the orchestrator; the token path dies when the relay is decommissioned.
     """
-    supplied = token or (
-        authorization.removeprefix("Bearer ").strip() if authorization else ""
-    )
-    configured = get_settings().bot_webhook_token
-    if not supplied or not hmac.compare_digest(supplied, configured):
-        raise ApiError(
-            code="SERVICE_UNAUTHORIZED",
-            message="Invalid or missing bot service token",
-            status_code=401,
-        )
     try:
         body = await request.json()
     except Exception:
@@ -316,6 +316,20 @@ async def rating_button(
     except Exception:
         logger.warning("Rating click: unparsable context, dropped")
         return {}
+    configured = get_settings().bot_webhook_token
+    supplied = token or (
+        authorization.removeprefix("Bearer ").strip() if authorization else ""
+    )
+    token_ok = bool(supplied) and hmac.compare_digest(supplied, configured)
+    signature_ok = bool(signature) and hmac.compare_digest(
+        signature, sign_rating_offer(parsed.ticket_id, configured)
+    )
+    if not (token_ok or signature_ok):
+        raise ApiError(
+            code="SERVICE_UNAUTHORIZED",
+            message="Invalid or missing rating click signature",
+            status_code=401,
+        )
     deps = request.app.state.deps
     # Owner bugfix (2026-11-25): this used to be a plain session without a
     # transaction - capture_score flushed the rating, the session closed,

@@ -572,14 +572,16 @@ async def test_legacy_high_score_without_review_request_is_not_consumed(
 
 
 @pytest.mark.anyio
-async def test_rating_card_buttons_carry_labels_and_numeric_context(monkeypatch) -> None:
+async def test_rating_card_buttons_carry_labels_and_native_signature(monkeypatch) -> None:
     from app.config import get_settings
     from app.integrations.tag.direct import TagDirectSender
+    from app.services.helped_buttons import sign_rating_offer
 
     monkeypatch.setenv("TAG_DIRECT_MODE", "false")
     monkeypatch.setenv("MATTERMOST_BASE_URL", "https://tag.example.test")
     monkeypatch.setenv("MATTERMOST_BOT_TOKEN", "mm-token")
-    monkeypatch.setenv("TAG_RATING_BUTTON_URL", "https://rating.example.test/hook")
+    monkeypatch.setenv("BOT_WEBHOOK_TOKEN", "rating-test-secret")
+    monkeypatch.setenv("TAG_HELPED_BUTTON_BASE_URL", "https://hub.example.test")
     get_settings.cache_clear()
     captured: dict = {}
 
@@ -608,6 +610,10 @@ async def test_rating_card_buttons_carry_labels_and_numeric_context(monkeypatch)
     assert [action["integration"]["context"] for action in actions] == [
         {"ticket_id": "t1", "score": n} for n in (1, 2, 3, 4, 5)
     ]
-    assert all(
-        action["integration"]["url"] == "https://rating.example.test/hook" for action in actions
+    # Stage B: native callback URL with an HMAC signature; no secret in the link.
+    expected_url = (
+        "https://hub.example.test/api/v1/integrations/tag/rating?signature="
+        + sign_rating_offer("t1", "rating-test-secret")
     )
+    assert all(action["integration"]["url"] == expected_url for action in actions)
+    assert "rating-test-secret" not in expected_url

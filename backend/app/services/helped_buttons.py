@@ -29,6 +29,15 @@ def sign_helped_offer(message_id: str | uuid.UUID, secret: str) -> str:
     return hmac.new(secret.encode(), str(message_id).encode(), hashlib.sha256).hexdigest()
 
 
+def sign_rating_offer(ticket_id: str | uuid.UUID, secret: str) -> str:
+    """Native rating-button callback signature (stage B, 2026-12-11).
+
+    Same HMAC scheme as the helped offer: the ticket id is the signed value,
+    the bot webhook secret never leaves the server in the button URL.
+    """
+    return sign_helped_offer(ticket_id, secret)
+
+
 @dataclass(frozen=True)
 class HelpedClickResult:
     accepted: bool = False

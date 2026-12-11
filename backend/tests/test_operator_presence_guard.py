@@ -665,3 +665,53 @@ async def test_ws_bootstrap_redis_failure_does_not_register_socket(monkeypatch):
         await ws._register_lease(deps, operator_id, "valid", "socket")
     last, _, count, _ = await state(redis, operator_id, "read")
     assert (last, count) == (0, 0)
+
+@pytest.mark.anyio
+async def test_sweep_logs_idle_warning_flip_to_audit(monkeypatch):
+    """Owner request (2026-12-11): the 30-minute idle warning ("����, �� ���
+    �����?") must leave a durable audit record � Redis state is ephemeral."""
+    redis = FakeRedis()
+    operator_id = uuid.uuid4()
+    operator = SimpleNamespace(id=operator_id, presence_status=PresenceStatus.ACTIVE)
+    await state(redis, operator_id, "start")
+    await state(redis, operator_id, "connect", "socket")
+    redis.now += IDLE_SECONDS + 60
+
+    added = []
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def scalars(self, query):
+            return SimpleNamespace(all=lambda: [operator_id])
+
+        async def scalar(self, query):
+            return operator
+
+        def add(self, obj):
+            added.append(obj)
+
+        async def flush(self):
+            return None
+
+        async def commit(self):
+            return None
+
+        async def rollback(self):
+            raise AssertionError("unexpected rollback")
+
+    assert await guard.sweep(Session, redis) == 0
+    assert [row.action for row in added] == ["operator.idle_warning"]
+    assert added[0].entity_id == operator_id
+    assert added[0].actor_id == operator_id
+    assert added[0].details == {"idle_seconds": IDLE_SECONDS + 60}
+    assert redis.publish_event.await_count == 1
+
+    # Second sweep does not re-warn and does not log again.
+    assert await guard.sweep(Session, redis) == 0
+    assert len(added) == 1
+    assert redis.publish_event.await_count == 1
