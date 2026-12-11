@@ -6,19 +6,36 @@ Reads DATABASE_URL from the local .env; read-only queries.
 """
 
 import asyncio
+import os
 import pathlib
 import re
 
 import asyncpg
 
-ENV = pathlib.Path(".env")
+# systemd units load /home/<user>/Support_hub/.env (EnvironmentFile),
+# pydantic-settings also reads the local .env relative to the working
+# directory - the DATABASE_URL may live in either (or in the process env).
+_CANDIDATES = [
+    pathlib.Path(".env"),
+    pathlib.Path(__file__).resolve().parents[2] / ".env",
+]
 
 
 def _db_url() -> str:
-    match = re.search(r"DATABASE_URL\s*=\s*[\"']?([^\"'\n]+)", ENV.read_text())
-    if match is None:
-        raise SystemExit("DATABASE_URL not found in .env")
-    return match.group(1).strip().replace("+asyncpg", "")
+    for source in [os.environ.get("DATABASE_URL"), *(_read(p) for p in _CANDIDATES)]:
+        if source:
+            return source.strip().replace("+asyncpg", "")
+    raise SystemExit(
+        "DATABASE_URL not found (checked env, "
+        + ", ".join(str(p) for p in _CANDIDATES) + ")"
+    )
+
+
+def _read(path: pathlib.Path) -> str | None:
+    if not path.exists():
+        return None
+    match = re.search(r"DATABASE_URL\s*=\s*[\"']?([^\"'\n]+)", path.read_text())
+    return match.group(1).strip() if match else None
 
 
 async def main() -> None:
