@@ -18,6 +18,7 @@ from app.api.history import router as history_router
 from app.api.notifications import router as notifications_router
 from app.api.operator import router as operator_router
 from app.api.operator_auth import router as operator_auth_router
+from app.api.stats_export import router as stats_export_router
 from app.api.tag_ingress import router as tag_ingress_router
 from app.api.team import router as team_router
 from app.api.ws import router as ws_router
@@ -62,6 +63,7 @@ def create_app(deps: Dependencies | None = None) -> FastAPI:
     install_error_handlers(app)
     app.include_router(health_router)
     app.include_router(tag_ingress_router)
+    app.include_router(stats_export_router)
     app.include_router(operator_auth_router)
     app.include_router(operator_router)
     app.include_router(history_router)

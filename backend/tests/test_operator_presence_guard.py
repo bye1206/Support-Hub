@@ -668,8 +668,8 @@ async def test_ws_bootstrap_redis_failure_does_not_register_socket(monkeypatch):
 
 @pytest.mark.anyio
 async def test_sweep_logs_idle_warning_flip_to_audit(monkeypatch):
-    """Owner request (2026-12-11): the 30-minute idle warning ("����, �� ���
-    �����?") must leave a durable audit record � Redis state is ephemeral."""
+    """Owner request (2026-12-11): the 30-minute idle warning banner
+    must leave a durable audit record (Redis state is ephemeral)."""
     redis = FakeRedis()
     operator_id = uuid.uuid4()
     operator = SimpleNamespace(id=operator_id, presence_status=PresenceStatus.ACTIVE)

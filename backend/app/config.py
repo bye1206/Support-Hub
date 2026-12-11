@@ -205,6 +205,10 @@ class Settings(BaseSettings):
     # and /rating accepts the signature. This field is kept only so old
     # .env files do not break; it is no longer read by the code.
     tag_rating_button_url: str = ""
+    # Orchestrator stats export (tech doc v1.0, 2026-12-11): static Bearer
+    # token for GET /api/v1/integrations/stats/*. Issued outside email;
+    # empty = the endpoints answer 401 (feature off).
+    orchestrator_stats_token: str = ""
     tag_helped_button_base_url: str = Field(
         default="", validation_alias=AliasChoices("TAG_HELPED_BUTTON_BASE_URL")
     )
