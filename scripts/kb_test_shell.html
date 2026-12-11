@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Support Hub · База знаний — тест</title>
+<style>
+/*__CSS__*/
+</style>
+</head>
+<body>
+<div id="shell">
+  <aside class="rail" id="rail">
+    <div class="brand-mark">s<span>•</span></div>
+    <button class="rail-button" data-demo title="Очередь обращений" aria-label="Очередь обращений"><svg viewBox="0 0 24 24"><path d="M3 13h4l2 3h6l2-3h4"/><path d="M5 5h14l2 8v6H3v-6l2-8Z"/></svg></button>
+    <button class="rail-button" data-demo title="История обращений"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg></button>
+    <button class="rail-button active" title="База знаний" aria-label="База знаний"><svg viewBox="0 0 24 24"><path d="M4 19V6a2 2 0 0 1 2-2h13v15H6a2 2 0 0 0-2 2Zm0 0a2 2 0 0 0 2 2h13"/><path d="M9 8h6M9 11h6"/></svg></button>
+    <button class="rail-button" data-demo title="Панель управления"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 13.5a7.6 7.6 0 0 0 0-3l2-1.5-2-3.4-2.3 1a7.6 7.6 0 0 0-2.6-1.5L14 2.6h-4L9.5 5a7.6 7.6 0 0 0-2.6 1.5l-2.3-1-2 3.4 2 1.5a7.6 7.6 0 0 0 0 3l-2 1.5 2 3.4 2.3-1a7.6 7.6 0 0 0 2.6 1.5l.5 2.7h4l.5-2.7a7.6 7.6 0 0 0 2.6-1.5l2.3 1 2-3.4-2-1.5Z"/></svg></button>
+    <div class="rail-spacer"></div>
+    <button class="rail-button" id="rbTheme" title="Сменить тему"></button>
+  </aside>
+  <div class="kb-page">
+    <aside class="kb-sidebar">
+      <input class="kb-search" id="q" placeholder="Поиск по статьям" autocomplete="off">
+      <button class="kb-new" id="kbnew">+ Новая статья</button>
+      <div class="kb-side-tools">
+        <button class="st-btn" id="rbQuick" title="Быстрый переход (Ctrl+O)"></button>
+        <button class="st-btn" id="rbGraph" title="Граф связей (Ctrl+G)"></button>
+        <span class="sp"></span>
+        <button class="st-btn" data-act="nf" title="Новая папка"></button>
+      </div>
+      <nav class="kb-list" id="tree" aria-label="Статьи"></nav>
+      <footer class="queue-footer" id="status"></footer>
+    </aside>
+    <section class="kb-content">
+      <div id="tabs" hidden></div>
+      <div class="kb-toolbar"><div id="crumb"></div><div class="sp"></div><button class="st-btn" id="modeBtn"></button></div>
+      <div id="doc"></div>
+    </section>
+  </div>
+</div>
+<script>
+(()=>{
+'use strict';
+function seed(){
+/*__SEED__*/
+}
+/*__APP__*/
+})();
+</script>
+</body>
+</html>
