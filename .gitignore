@@ -45,3 +45,11 @@ deploy/*.sql
 deploy/wheels/
 deploy/*.tar.gz
 frontend/shot.cjs
+
+# Local archives, duplicates and one-off artifacts (not project source)
+*.7z
+CAinfo/
+songs/
+=0.115,
+Новые сертификаты корп ЦС.zip
+scripts/tmp_css.py
