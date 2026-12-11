@@ -176,7 +176,11 @@ async def _deliver_stats_push(ctx: dict[str, Any], event: OutboxEvent) -> None:
     if not item:
         logger.error("Stats push event %s has no snapshot payload", event.id)
         return
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    # Corp endpoints (e.g. rag-dash.corp.tander.ru) chain to the corporate
+    # root CA, absent from the httpx/certifi bundle: verify against the
+    # configured PEM (system bundle or corp CA file) when provided.
+    verify: bool | str = settings.stats_push_ca_file or True
+    async with httpx.AsyncClient(timeout=10.0, verify=verify) as client:
         response = await client.post(
             settings.stats_push_url,
             json=item,

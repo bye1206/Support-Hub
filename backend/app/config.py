@@ -216,6 +216,10 @@ class Settings(BaseSettings):
     # pull endpoints).
     stats_push_url: str = ""
     stats_push_token: str = ""
+    # TLS: httpx verifies against its bundled CAs, which do not include the
+    # corporate root CA. Point this to a PEM file with the corp CA (or the
+    # system bundle) on the VM; empty = default certifi verification.
+    stats_push_ca_file: str = ""
     tag_helped_button_base_url: str = Field(
         default="", validation_alias=AliasChoices("TAG_HELPED_BUTTON_BASE_URL")
     )
