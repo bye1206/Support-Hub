@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Support Hub — превью видео в диалоге</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap">
+<style>
+  body { margin: 0; background: #f4f5f7; font-family: Inter, system-ui, sans-serif; color: #17191d; }
+  .wrap { max-width: 640px; margin: 32px auto; padding: 0 16px; }
+  h1 { font-size: 15px; font-weight: 600; }
+  p.note { font-size: 12px; color: #6b7280; margin-top: -6px; }
+  .message { display: flex; gap: 10px; margin: 14px 0; }
+  .message-avatar { width: 32px; height: 32px; border-radius: 50%; background: #e2001a; color: #fff; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; flex: none; }
+  .message-content { max-width: 460px; }
+  .message-heading { display: flex; gap: 8px; align-items: baseline; font-size: 11px; margin-bottom: 4px; }
+  .message-heading time { color: #8a93a2; }
+  .message-bubble { background: #fff; border: 1px solid #e6e8ec; border-radius: 10px; padding: 10px 12px; font-size: 13.5px; line-height: 1.45; }
+  .message-files { margin-top: 8px; }
+  .message-video { display: block; width: 100%; max-height: 320px; border-radius: 8px; border: 1px solid rgba(226, 0, 26, 0.25); background: #000; }
+  .message-file { display: flex; align-items: center; gap: 8px; background: #f7f8fa; border: 1px solid #e6e8ec; border-radius: 8px; padding: 8px 10px; font-size: 12px; color: #6b7280; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Как видео будет выглядеть в диалоге оператора</h1>
+  <p class="note">Это тот же плеер, что в кабинете: встроен в сообщение, без скачивания. Play, пауза, перемотка, громкость, полный экран — штатные контролы браузера.</p>
+
+  <div class="message">
+    <div class="message-avatar">К</div>
+    <div class="message-content">
+      <div class="message-heading"><strong>Клиент</strong><time>08.12.2026 17:41</time></div>
+      <div class="message-bubble">
+        Не открывается отчёт, вот запись экрана
+        <div class="message-files">
+          <video class="message-video" src="sample.mp4" controls preload="metadata" title="screen-record.mp4"></video>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="message">
+    <div class="message-avatar" style="background:#8a93a2">О</div>
+    <div class="message-content">
+      <div class="message-heading"><strong>Оператор</strong><time>08.12.2026 17:42</time></div>
+      <div class="message-bubble">Вижу, спасибо. Сейчас проверю.</div>
+    </div>
+  </div>
+
+  <p class="note">Для сравнения — как было раньше (белый чип, только скачивание):</p>
+  <div class="message">
+    <div class="message-avatar">К</div>
+    <div class="message-content">
+      <div class="message-bubble">
+        <div class="message-file">⬇ screen-record.mp4 · 2.5 МБ</div>
+      </div>
+    </div>
+  </div>
+</div>
+</body>
+</html>

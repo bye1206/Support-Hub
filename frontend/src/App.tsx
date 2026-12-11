@@ -1,20 +1,37 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type FormEvent,
 } from "react";
 import { RatingBadge } from "./RatingBadge";
+import TicketId from "./TicketId";
+import { formatMoscow } from "./moscow-time";
+import { formatSlaHistoryEvent } from "./sla-history";
 import "./App.css";
 import { AdminPanel } from "./AdminPanel";
 import { Composer } from "./Composer";
+import KnowledgeBaseWorkspace from "./KnowledgeBaseWorkspace";
+import HistoryWorkspace from "./HistoryWorkspace";
+import TeamsWorkspace from "./TeamsWorkspace";
+import NotificationCenter, { NotificationBell, type NotificationOpenTarget } from "./NotificationCenter";
+import { useNotifications } from "./notification-model";
+import { useNotificationAlerts, type NotificationAlertEvent } from "./notification-alerts";
+import OperatorIdle from "./operator-idle";
+import UserDetailsDialog, { type AdInfo, type UserDetailsTarget } from "./UserDetailsDialog";
+import UserInteractionRatings, { InteractionResolveDialog } from "./UserInteractionRatings";
+import { attachmentBlob, KB_LIVE_EVENT, type KbArticle } from "./knowledge-base-model";
 import { TicketRow } from "./TicketRow";
-import { HistoryMessages, Timeline } from "./Timeline";
+import { useQueue } from "./queue-model";
+import { Timeline } from "./Timeline";
 import {
   ago,
   initials,
+  mergeMessages,
+  type Message,
   shortFio,
   shortId,
   statusName,
@@ -25,7 +42,7 @@ import {
 type Note = {
   note_id: string;
   conversation_id: string;
-  author_id: string;
+  author_id?: string | null;
   author_name?: string | null;
   body: string;
   created_at: string;
@@ -76,33 +93,8 @@ type Colleague = {
   display_name: string | null;
   email: string;
   presence_status?: string;
-  // Owner (2026-11-26): the rating badge next to the name.
   avg_rating?: number | null;
 };
-type AdInfo = {
-  available: boolean;
-  login?: string;
-  full_name?: string;
-  email?: string;
-  title?: string;
-  department?: string;
-  company?: string;
-  phone?: string;
-  mobile?: string;
-  manager?: string;
-  disabled?: boolean;
-  locked?: boolean;
-  password_changed_at?: string | null;
-  password_expires_at?: string | null;
-  groups?: AdGroup[];
-  photo_url?: string;
-  synced_at?: string | null;
-  demo?: boolean;
-  // Owner (2026-11-20): why a manual refresh produced nothing — the button
-  // used to report success even when AD returned no card.
-  refresh_error?: "not_configured" | "no_identity" | "not_found" | "unavailable";
-};
-
 const adRefreshErrors: Record<string, string> = {
   not_configured: "AD не подключён: нет сервисной учётки",
   no_identity: "Нет логина для поиска в AD",
@@ -117,7 +109,6 @@ type TeamMember = {
   presence_since: string;
   open_tickets: number;
   max_active_tickets: number;
-  // Owner (2026-11-20): the golden-crown rating next to the profile.
   avg_rating?: number | null;
 };
 const presenceLabels = {
@@ -170,141 +161,9 @@ type OperatorProfile = {
   email: string;
   display_name: string;
   role: string;
-  // Owner (2026-11-20): the golden-crown rating in the footer.
   avg_rating?: number | null;
 };
 type Theme = "light" | "dark";
-type AdGroup = { name: string; description?: string };
-type AdSearchResult = {
-  login: string;
-  full_name: string;
-  email: string;
-  title: string;
-  department: string;
-  company: string;
-  phone: string;
-  mobile?: string;
-  manager?: string;
-  disabled: boolean;
-  locked?: boolean;
-  groups: AdGroup[];
-  password_changed_at: string | null;
-  password_expires_at: string | null;
-  demo?: boolean;
-  photo?: string;
-};
-type HistorySearchType = "name" | "login" | "email" | "text" | "id";
-type HistoryFilters = {
-  from: string;
-  to: string;
-  query: string;
-  searchType: HistorySearchType;
-  operator: string;
-};
-const emptyHistoryFilters: HistoryFilters = {
-  from: "",
-  to: "",
-  query: "",
-  searchType: "name",
-  operator: "",
-};
-const historySearchLabels: Record<HistorySearchType, string> = {
-  name: "По ФИО",
-  login: "По логину",
-  email: "По email",
-  text: "По тексту в сообщении",
-  id: "По ID обращения",
-};
-const WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
-function HistoryCalendar({
-  from,
-  to,
-  onApply,
-}: {
-  from: string;
-  to: string;
-  onApply: (from: string, to: string) => void;
-}) {
-  const initial = from || to || new Date().toISOString().slice(0, 10);
-  const [month, setMonth] = useState(() => {
-    const [y, m] = initial.split("-").map(Number);
-    return new Date(y, (m || 1) - 1, 1);
-  });
-  // First click anchors the range, second click completes it.
-  const [anchor, setAnchor] = useState<string | null>(null);
-  const year = month.getFullYear();
-  const monthIndex = month.getMonth();
-  const offset = (new Date(year, monthIndex, 1).getDay() + 6) % 7;
-  const daysInMonth = new Date(year, monthIndex + 1, 0).getDate();
-  const monthLabel = month.toLocaleDateString("ru-RU", {
-    month: "long",
-    year: "numeric",
-  });
-  const click = (iso: string) => {
-    if (!anchor) {
-      setAnchor(iso);
-      onApply(iso, iso);
-      return;
-    }
-    const [start, end] = anchor <= iso ? [anchor, iso] : [iso, anchor];
-    setAnchor(null);
-    onApply(start, end);
-  };
-  return (
-    <div className="range-calendar">
-      <div className="range-head">
-        <button
-          type="button"
-          aria-label="Предыдущий месяц"
-          onClick={() => setMonth(new Date(year, monthIndex - 1, 1))}
-        >
-          ‹
-        </button>
-        <strong>{monthLabel}</strong>
-        <button
-          type="button"
-          aria-label="Следующий месяц"
-          onClick={() => setMonth(new Date(year, monthIndex + 1, 1))}
-        >
-          ›
-        </button>
-      </div>
-      <div className="range-grid">
-        {WEEKDAYS.map((day) => (
-          <span key={day} className="range-dow">
-            {day}
-          </span>
-        ))}
-        {Array.from({ length: offset }, (_, index) => (
-          <span key={`pad-${index}`} />
-        ))}
-        {Array.from({ length: daysInMonth }, (_, index) => {
-          const day = index + 1;
-          const iso = `${year}-${String(monthIndex + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-          const classes = ["range-day"];
-          if (from && to && iso >= from && iso <= to) classes.push("in-range");
-          if (iso === from) classes.push("range-start");
-          if (iso === to) classes.push("range-end");
-          return (
-            <button
-              key={iso}
-              type="button"
-              className={classes.join(" ")}
-              onClick={() => click(iso)}
-            >
-              {day}
-            </button>
-          );
-        })}
-      </div>
-      <div className="range-hint">
-        {from || to
-          ? `${from || "…"} — ${to || "…"}`
-          : "Выберите первую дату, затем вторую — период подсветится"}
-      </div>
-    </div>
-  );
-}
 function ThemeIcon({ theme }: { theme: Theme }) {
   return theme === "dark" ? (
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.2 15.3A8.4 8.4 0 0 1 8.7 3.8 8.5 8.5 0 1 0 20.2 15.3Z" /><path d="M16.5 3.5v4M14.5 5.5h4" /></svg>
@@ -312,46 +171,6 @@ function ThemeIcon({ theme }: { theme: Theme }) {
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4" /><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3 11.3 1.42 1.42" /></svg>
   );
 }
-const priorityName: Record<string, string> = {
-  LOW: "Низкий",
-  NORMAL: "Обычный",
-  HIGH: "Высокий",
-  URGENT: "Срочный",
-};
-// Owner (2026-11-17): audible ping for incoming user messages — WebAudio,
-// no binary asset needed.
-// Owner (2026-11-18): softer two-note "ding" (G5 -> C6, triangle) instead of
-// the shrill sines — pleasant for frequent use, still noticeable.
-const playPing = () => {
-  try {
-    const Ctx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext })
-        .webkitAudioContext;
-    if (!Ctx) return;
-    const ctx = new Ctx();
-    const play = (freq: number, at: number, dur: number, vol: number) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = "triangle";
-      osc.frequency.setValueAtTime(freq, at);
-      gain.gain.setValueAtTime(0.0001, at);
-      gain.gain.exponentialRampToValueAtTime(vol, at + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.0001, at + dur);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(at);
-      osc.stop(at + dur + 0.05);
-      osc.onended = () => void ctx.close();
-    };
-    const t0 = ctx.currentTime;
-    play(784, t0, 0.35, 0.05);
-    play(1046.5, t0 + 0.11, 0.5, 0.04);
-  } catch {
-    // sound is a nicety, never a failure
-  }
-};
-
 const readCredentials = (): Credentials => {
   try {
     const parsed = JSON.parse(sessionStorage.getItem("support-hub-operator") || "null");
@@ -366,160 +185,40 @@ const fmtDuration = (ms: number) => {
   const minutes = total % 60;
   return hours > 0 ? `${hours} ч ${minutes} мин` : `${minutes} мин`;
 };
-type KbAttachmentView = {
-  attachment_id: string;
-  file_name: string;
-  mime_type: string;
-  size_bytes: number;
-};
-type KbArticle = {
-  article_id: string;
-  title: string;
-  body: string;
-  updated_at: string;
-  is_active?: boolean;
-  created_by?: string | null;
-  created_at?: string;
-  updated_by?: string | null;
-  deleted_by?: string | null;
-  deleted_at?: string | null;
-  attachments?: KbAttachmentView[];
-};
-type KbHistoryEvent = {
-  action: string;
-  actor_name: string | null;
-  created_at: string;
-};
-
-// Owner (2026-11-26): an image referenced in the body via its
-// `attachment:<id>` marker is fetched with the auth header and shown
-// inline (plain <img> cannot send Authorization).
-function KbInlineImage({ id, token }: { id: string; token: string }) {
-  const [src, setSrc] = useState<string | null>(null);
-  useEffect(() => {
-    let objectUrl: string | null = null;
-    let alive = true;
-    fetch(`/api/v1/admin/kb/attachments/${id}/file`, {
-      headers: { Authorization: `Bearer ${token}` },
-    })
-      .then((response) => (response.ok ? response.blob() : null))
-      .then((blob) => {
-        if (blob && alive) {
-          objectUrl = URL.createObjectURL(blob);
-          setSrc(objectUrl);
-        }
-      })
-      .catch(() => undefined);
-    return () => {
-      alive = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [id, token]);
-  return src ? <img className="kb-inline-image" src={src} alt="" /> : null;
-}
-
-// Owner (2026-11-26): renders article text with `attachment:<id>` markers
-// resolved — images INLINE, other files as links. Shared by the article
-// view and the editor's live preview ("скриншот прямо в тексте").
-function KbBody({
-  body,
-  attachments,
-  token,
-  onDownload,
-}: {
-  body: string;
-  attachments: KbAttachmentView[];
-  token: string;
-  onDownload: (item: KbAttachmentView) => void;
-}) {
-  return (
-    <>
-      {body
-        .split(/(attachment:[0-9a-fA-F-]{36})/)
-        .map((part, index) => {
-          const marker = part.match(/^attachment:([0-9a-fA-F-]{36})$/);
-          if (!marker) {
-            return <span key={index}>{part}</span>;
-          }
-          const file = attachments.find(
-            (item) => item.attachment_id === marker[1],
-          );
-          if (!file) {
-            return <span key={index}>{part}</span>;
-          }
-          return file.mime_type.startsWith("image/") ? (
-            <KbInlineImage key={index} id={file.attachment_id} token={token} />
-          ) : (
-            <button
-              key={index}
-              className="kb-inline-file"
-              onClick={() => onDownload(file)}
-            >
-              {file.file_name}
-            </button>
-          );
-        })}
-    </>
-  );
-}
-
-async function adminApi<T>(
-  path: string,
-  auth: Credentials,
-  init?: RequestInit,
-): Promise<T> {
-  // Owner (2026-11-25): the knowledge base moved out of the admin panel
-  // into the workspace rail — every operator manages it here, so the
-  // workspace needs the admin endpoints too (they accept operator
-  // tokens; write access is enforced server-side).
-  const response = await fetch(`/api/v1/admin${path}`, {
-    ...init,
-    headers: {
-      // FormData sets its own multipart boundary — never pre-set JSON.
-      ...(init?.body && !(init.body instanceof FormData)
-        ? { "Content-Type": "application/json" }
-        : {}),
-      Authorization: `Bearer ${auth.token}`,
-      ...init?.headers,
-    },
-  });
-  if (!response.ok) {
-    if (response.status === 401) {
-      sessionStorage.removeItem("support-hub-operator");
-      window.location.reload();
-      throw Error("Сессия истекла — войдите заново");
-    }
-    let msg = `Ошибка ${response.status}`;
-    try {
-      const body = await response.json();
-      msg = body?.error?.message || body?.detail || msg;
-    } catch {
-      /* no response body */
-    }
-    throw Error(msg);
-  }
-  if (response.status === 204) return undefined as T;
-  return response.json() as Promise<T>;
-}
-
 async function api<T>(
   path: string,
   auth: Credentials,
   init?: RequestInit,
 ): Promise<T> {
-  const response = await fetch(`/api/v1/operator${path}`, {
-    ...init,
-    headers: {
-      // FormData sets its own multipart boundary — never pre-set JSON.
-      ...(init?.body && !(init.body instanceof FormData)
-        ? { "Content-Type": "application/json" }
-        : {}),
-      Authorization: `Bearer ${auth.token}`,
-      ...init?.headers,
-    },
-  });
+  const signal = init?.signal;
+  let rejectAbort: (reason: unknown) => void = () => {};
+  const aborted = new Promise<never>((_, reject) => { rejectAbort = reject; });
+  void aborted.catch(() => undefined);
+  const onAbort = () => rejectAbort(new DOMException("Aborted", "AbortError"));
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener("abort", onAbort, { once: true });
+  let response: Response;
+  try {
+    response = await Promise.race([
+      fetch(`/api/v1/operator${path}`, {
+        ...init,
+        headers: {
+          // FormData sets its own multipart boundary — never pre-set JSON.
+          ...(init?.body && !(init.body instanceof FormData)
+            ? { "Content-Type": "application/json" }
+            : {}),
+          Authorization: `Bearer ${auth.token}`,
+          ...init?.headers,
+        },
+      }),
+      aborted,
+    ]);
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
   if (!response.ok) {
-    if (response.status === 401) {
+    if (response.status === 401 && readCredentials().token === auth.token) {
       // The session is gone (expired / backend restart): back to sign-in.
       sessionStorage.removeItem("support-hub-operator");
       window.location.reload();
@@ -532,11 +231,104 @@ async function api<T>(
     } catch {
       /* no response body */
     }
-    throw Error(msg);
+    throw Object.assign(Error(msg), { status: response.status });
   }
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
+const CHAT_LOAD_TIMEOUT_MS = 15000;
+// Normal chat opens use the server's 24-hour organizational-card cache;
+// the browser cache expires after five minutes so it cannot extend the AD TTL.
+const AD_INFO_CACHE_MS = 300000;
+// Owner (2026-12-09): clicking a details row copies its value (operator
+// request) — clipboard API first, hidden-textarea fallback like TicketId.
+async function copyPlain(text: string): Promise<void> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+  } catch {
+    // fall through to the textarea fallback
+  }
+  const buffer = document.createElement("textarea");
+  buffer.value = text;
+  buffer.className = "ticket-id-copy-buffer";
+  document.body.append(buffer);
+  try {
+    buffer.select();
+    if (!document.execCommand?.("copy")) throw new Error("copy failed");
+  } finally {
+    buffer.remove();
+  }
+}
+function isAbortError(cause: unknown): boolean {
+  return cause instanceof DOMException && cause.name === "AbortError";
+}
+function bindSignal(parent: AbortSignal, timeoutMs = CHAT_LOAD_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const onParent = () => controller.abort();
+  if (parent.aborted) controller.abort();
+  else parent.addEventListener("abort", onParent);
+  return {
+    signal: controller.signal,
+    stop() {
+      window.clearTimeout(timer);
+      parent.removeEventListener("abort", onParent);
+    },
+  };
+}
+function createWorkspaceRequests(auth: Credentials) {
+  const entries = new Map<string, { value?: unknown; expires: number; pending?: Promise<unknown>; signal?: AbortSignal }>();
+  return {
+    async get<T>(path: string, ttl = 0, signal?: AbortSignal): Promise<T> {
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      const cached = entries.get(path);
+      if (cached && cached.expires > Date.now() && cached.value !== undefined) return cached.value as T;
+      if (cached?.pending && (!signal || cached.signal === signal)) return cached.pending as Promise<T>;
+      const entry: { value?: unknown; expires: number; pending?: Promise<unknown>; signal?: AbortSignal } = { expires: 0, signal };
+      entries.set(path, entry);
+      const limited = signal ? bindSignal(signal) : null;
+      const pending = api<T>(path, auth, limited ? { signal: limited.signal } : undefined).finally(() => limited?.stop()).then((value) => {
+        if (entries.get(path) === entry) {
+          if (ttl) {
+            entry.value = value;
+            entry.expires = Date.now() + ttl;
+            entry.pending = undefined;
+          } else entries.delete(path);
+        }
+        return value;
+      }, (cause: unknown) => {
+        if (entries.get(path) === entry) entries.delete(path);
+        throw cause;
+      });
+      if (signal) signal.addEventListener("abort", () => {
+        if (entries.get(path) === entry) entries.delete(path);
+      }, { once: true });
+      entry.pending = pending;
+      return pending;
+    },
+    set(path: string, value: unknown, ttl: number) {
+      entries.set(path, { value, expires: Date.now() + ttl });
+    },
+    invalidate(path?: string) {
+      if (path) entries.delete(path);
+      else entries.clear();
+    },
+  };
+}
+
+function retainEqual<T>(previous: T, next: T): T {
+  return JSON.stringify(previous) === JSON.stringify(next) ? previous : next;
+}
+
+function queueRowTop(element: HTMLElement): number {
+  const transform = window.getComputedStyle(element).transform;
+  const translation = transform && transform !== "none" ? new DOMMatrixReadOnly(transform).m42 : 0;
+  return element.getBoundingClientRect().top - translation;
+}
+
 export default function App() {
   const [theme, setTheme] = useState<Theme>(() =>
     typeof localStorage !== "undefined" &&
@@ -549,9 +341,8 @@ export default function App() {
     [colleagues, setColleagues] = useState<Colleague[]>([]),
     [team, setTeam] = useState<TeamMember[]>([]),
     [teamOpen, setTeamOpen] = useState(false),
-    [teamMember, setTeamMember] = useState<TeamMember | null>(null),
-    [teamTickets, setTeamTickets] = useState<Ticket[]>([]),
-    [teamTicket, setTeamTicket] = useState<Ticket | null>(null),
+    [teamVisited, setTeamVisited] = useState(false),
+    [teamRefreshKey, setTeamRefreshKey] = useState(0),
     [profileMenuOpen, setProfileMenuOpen] = useState(false),
     [transferOpen, setTransferOpen] = useState(false),
     [transferConfirm, setTransferConfirm] = useState<Colleague | null>(null),
@@ -561,10 +352,9 @@ export default function App() {
     // Owner (2026-11-19): the SLA modal works for any ticket (history too).
     [slaTicket, setSlaTicket] = useState<Ticket | null>(null),
     [slaEvents, setSlaEvents] = useState<SlaHistoryEvent[]>([]),
-    [historyOpen, setHistoryOpen] = useState(false),
-    [historyDetail, setHistoryDetail] = useState<Ticket | null>(null),
+    [userHistoryKey, setUserHistoryKey] = useState<string | null>(null),
+    [userHistoryScopes, setUserHistoryScopes] = useState<{ userId: string; ticketId: string }[]>([]),
     [sessionOpen, setSessionOpen] = useState(false),
-    [tickets, setTickets] = useState<Ticket[]>([]),
     [selectedId, setSelectedId] = useState<string | null>(null),
     [current, setCurrent] = useState<Ticket | null>(null),
     [operatorId, setOperatorId] = useState(""),
@@ -573,10 +363,7 @@ export default function App() {
     [profile, setProfile] = useState<OperatorProfile | null>(null),
     [categories, setCategories] = useState<Category[]>([]),
     [assignmentHistory, setAssignmentHistory] = useState<AssignmentEvent[]>([]),
-    // Owner (2026-11-19): moves for the history page details aside.
-    [historyMoves, setHistoryMoves] = useState<AssignmentEvent[]>([]),
-    [historyMovesExpanded, setHistoryMovesExpanded] = useState(false),
-    [previousTickets, setPreviousTickets] = useState<Ticket[]>([]),
+
     [ticketTags, setTicketTags] = useState<TicketTag[]>([]),
     [adInfo, setAdInfo] = useState<AdInfo | null>(null),
     // Owner (2026-11-18): until the AD card for the CURRENT ticket arrives,
@@ -592,58 +379,18 @@ export default function App() {
     [opPhoto, setOpPhoto] = useState<string | null>(null),
     [notes, setNotes] = useState<Note[]>([]),
     [historyPage, setHistoryPage] = useState(false),
-    [historyFilters, setHistoryFilters] = useState<HistoryFilters>(emptyHistoryFilters),
-    [historyResults, setHistoryResults] = useState<Ticket[]>([]),
-    [historyPopover, setHistoryPopover] = useState<
-      "date" | "search" | "operator" | null
-    >(null),
-    [historyPageTicket, setHistoryPageTicket] = useState<Ticket | null>(null),
-    [resolveOpen, setResolveOpen] = useState(false),
-    // Owner (2026-11-19): files dropped anywhere on the dialog window are
-    // forwarded to the composer via this queue.
-    [droppedFiles, setDroppedFiles] = useState<File[]>([]),
-    // Owner (2026-11-23, plan item 8): knowledge base articles for hints.
-    // Owner (2026-11-26): the KB PAGE list (kbArticles) and the composer
-    // hints (kbHints) are SEPARATE — the 5 s queue poll used to overwrite
-    // the page list with /operator/kb (active-only), which could make
-    // freshly created articles vanish in front of the operator.
-    [kbArticles, setKbArticles] = useState<KbArticle[]>([]),
+    [historyVisited, setHistoryVisited] = useState(false),
+    [resolveOpen, setResolveOpen] = useState<{ ticketId: string; userId: string; token: string } | null>(null),
     [kbHints, setKbHints] = useState<KbArticle[]>([]),
-    // Owner (2026-11-25): the KB library lives in the workspace rail —
-    // search, add, edit, delete, restore (out of the admin panel).
     [kbLibraryOpen, setKbLibraryOpen] = useState(false),
-    [kbQuery, setKbQuery] = useState(""),
-    [kbNewTitle, setKbNewTitle] = useState(""),
-    [kbNewBody, setKbNewBody] = useState(""),
-    [kbEditing, setKbEditing] = useState<KbArticle | null>(null),
-    // Owner (2026-11-26): OneNote-style two-pane KB — the sidebar lists
-    // pages, the pane shows/edits the selected one.
-    [kbSelectedId, setKbSelectedId] = useState<string | null>(null),
-    [kbCreating, setKbCreating] = useState(false),
-    [kbArchive, setKbArchive] = useState<KbArticle[]>([]),
-    // Owner (2026-11-26): the per-article history modal (audit log).
-    [kbHistoryFor, setKbHistoryFor] = useState<KbArticle | null>(null),
-    [kbHistory, setKbHistory] = useState<KbHistoryEvent[]>([]),
-    // Owner (2026-11-26): the trash page (deleted articles) is a mode of
-    // the KB page, not a footer section.
-    [kbMode, setKbMode] = useState<"articles" | "archive">("articles"),
-    [kbArchiveQuery, setKbArchiveQuery] = useState(""),
-    // Owner (2026-11-26): attachment upload progress + drag-over glow.
-    [kbUploading, setKbUploading] = useState(false),
-    [kbDragOver, setKbDragOver] = useState(false),
-    [dragOverConversation, setDragOverConversation] = useState(false),
-    [resolveCategoryId, setResolveCategoryId] = useState(""),
-    [resolveThemeId, setResolveThemeId] = useState(""),
-    [historyLoading, setHistoryLoading] = useState(false),
-    [historySearched, setHistorySearched] = useState(false),
+    [kbVisited, setKbVisited] = useState(false),
+    [interactionRevisions, setInteractionRevisions] = useState<Record<string, number>>({}),
+    [interactionReady, setInteractionReady] = useState(0),
+
     [queueTab, setQueueTab] = useState<"mine" | "queue">("mine"),
     [queueGroup, setQueueGroup] = useState("all"),
-    [visibleCount, setVisibleCount] = useState(100),
-    [adOpen, setAdOpen] = useState(false),
-    [adDetail, setAdDetail] = useState<AdSearchResult | null>(null),
-    [adSearching, setAdSearching] = useState(false),
+    [userDetails, setUserDetails] = useState<(UserDetailsTarget & { token: string; initialTab?: "profile" | "interaction" }) | null>(null),
     [adRefreshing, setAdRefreshing] = useState(false),
-    [adGroupQuery, setAdGroupQuery] = useState(""),
     [loading, setLoading] = useState(false),
     [error, setError] = useState(""),
     [toast, setToast] = useState(""),
@@ -651,15 +398,103 @@ export default function App() {
       "queue",
     ),
     [details, setDetails] = useState(true);
+  useEffect(() => {
+    setHistoryPage(false);
+    setHistoryVisited(false);
+    setTeamOpen(false);
+    setTeamVisited(false);
+    setTeamRefreshKey(0);
+    setUserHistoryKey(null);
+    setUserHistoryScopes([]);
+    setUserDetails(null);
+    setInteractionRevisions({});
+    setInteractionReady(0);
+  }, [auth.token]);
+  useEffect(() => { setResolveOpen(null); }, [selectedId, auth.token]);
+  const notifications = useNotifications(auth.token);
+  const [alertIdentity, setAlertIdentity] = useState<{ token: string; operatorId: string } | null>(null);
+  const [notificationTarget, setNotificationTarget] = useState<(NotificationOpenTarget & { token: string }) | null>(null);
+  const alertRequest = useRef(0);
+  const openAlert = useCallback((event: NotificationAlertEvent) => {
+    if (event.ticket_id && event.conversation_id) {
+      setNotificationTarget({ ticket_id: event.ticket_id, conversation_id: event.conversation_id, requestId: ++alertRequest.current, token: auth.token });
+    }
+    notifications.store.setOpen(true);
+  }, [auth.token, notifications.store]);
+  const alerts = useNotificationAlerts(alertIdentity?.token === auth.token ? alertIdentity.operatorId : null, auth.token, openAlert);
+  const notifyAlert = alerts.notify;
+  const [queueUnseen, setQueueUnseen] = useState<ReadonlySet<string>>(() => new Set());
+  const queueViewRef = useRef(true);
+  useEffect(() => { setQueueUnseen(new Set()); }, [auth.token]);
+  const queueUnseenView = !historyPage && userHistoryKey === null && !adminOpen && !kbLibraryOpen && !teamOpen;
+  queueViewRef.current = queueUnseenView;
+  useEffect(() => {
+    if (queueUnseenView) setQueueUnseen(previous => previous.size ? new Set() : previous);
+  }, [queueUnseenView]);
+  const notificationStoreRef = useRef(notifications.store);
+  notificationStoreRef.current = notifications.store;
+  const requests = useMemo(() => createWorkspaceRequests({ token: auth.token }), [auth.token]);
+  const requestScope = useRef(0);
+  const ticketRequest = useRef(0);
+  const mutationVersions = useRef(new Map<string, number>());
+  const currentRef = useRef(current);
+  currentRef.current = current;
+  const messageRefresh = useRef<{ id: string; scope: number; selection: number; queued: boolean } | null>(null);
+  const metadataRefresh = useRef<{ id: string; scope: number; selection: number; queued: boolean } | null>(null);
+  const syncTicketQueued = useRef(false);
+  const selectionVersion = useRef(0);
+  const chatAbort = useRef(new AbortController());
+  const replaceChatRequest = () => {
+    chatAbort.current.abort();
+    chatAbort.current = new AbortController();
+  };
+  const kbVersion = useRef(0);
+  const scrollEntries = useRef<{ ticketId: string | null; ids: Set<string> }>({ ticketId: null, ids: new Set() });
+  useEffect(() => {
+    replaceChatRequest();
+    requestScope.current++;
+    mutationVersions.current.clear();
+    setCurrent(null);
+    currentIdRef.current = null;
+    detailsTicketRef.current = null;
+    setNotes([]);
+    setAssignmentHistory([]);
+    setTicketTags([]);
+    setOperatorId("");
+    operatorIdRef.current = null;
+    adInfoReadyRef.current = null;
+    adUserRef.current = null;
+    setAdInfo(null);
+    setAdInfoReadyFor(null);
+    return () => {
+      chatAbort.current.abort();
+      requestScope.current++;
+      ticketRequest.current++;
+      syncInFlight.current = null;
+      syncQueued.current = false;
+      syncTicketQueued.current = false;
+      messageRefresh.current = null;
+      metadataRefresh.current = null;
+    };
+  }, [requests]);
+  const [ratingInvalidation, setRatingInvalidation] = useState(0);
+  const invalidateRatings = useRef<() => void>(() => {});
+  const reloadProfile = useRef<() => void>(() => {});
+  const resolveTargetRef = useRef(resolveOpen);
+  resolveTargetRef.current = resolveOpen;
+  const interactionUsers = useRef(new Set<string>());
+  interactionUsers.current = new Set([current?.user_id, userDetails?.userId].filter((value): value is string => Boolean(value)));
+  const interactionRefreshKey = (userId: string) => `${interactionReady}:${interactionRevisions[userId] ?? 0}`;
+  const conversationDropZone = useRef<HTMLElement>(null);
   const socket = useRef<WebSocket | null>(null),
     retry = useRef<number>(),
     history = useRef<HTMLDivElement>(null),
-    historySearchRef = useRef<HTMLInputElement>(null),
+
     selectedRef = useRef<string | null>(null),
     adPhotosRef = useRef<Record<string, string>>({}),
     tagAvatarsRef = useRef<Record<string, string>>({});
   // Perf round (2026-11-17): WS event bursts coalesce into one sync.
-  const syncInFlight = useRef(false),
+  const syncInFlight = useRef<Promise<void> | null>(null),
     syncQueued = useRef(false),
     syncRef = useRef<() => void>(() => {}),
     syncTimer = useRef(0),
@@ -677,14 +512,37 @@ export default function App() {
     // to the bottom while reading the tail; never reset it mid-read.
     currentIdRef = useRef<string | null>(null),
     stickToBottom = useRef(true);
-  const scheduleSync = useCallback(() => {
-    window.clearTimeout(syncTimer.current);
-    syncTimer.current = window.setTimeout(() => syncRef.current(), 400);
+  const scheduleSync = useCallback((includeTicket = true) => {
+    syncTicketQueued.current ||= includeTicket;
+    if (syncInFlight.current) {
+      syncQueued.current = true;
+      return;
+    }
+    if (syncTimer.current) return;
+    syncTimer.current = window.setTimeout(() => {
+      syncTimer.current = 0;
+      syncRef.current();
+    }, 400);
   }, []);
   const ready = Boolean(auth.token);
   const meEntry = team.find((member) => member.operator_id === operatorId);
   const presence: Presence = meEntry?.presence_status ?? "ACTIVE";
   const presenceSince = meEntry?.presence_since ?? null;
+  const closeForIdleWarning = () => {
+    notifications.store.setOpen(false);
+    setUserDetails(null);
+    setResolveOpen(null);
+    setSlaTicket(null);
+    setSessionOpen(false);
+  };
+  const expireIdleSession = () => {
+    if (readCredentials().token !== auth.token) return;
+    sessionStorage.removeItem("support-hub-operator");
+    setAuth({ token: "" });
+    setProfile(null);
+    setProfileMenuOpen(false);
+    setError("Сессия истекла — войдите заново");
+  };
   const [nowTs, setNowTs] = useState(() => Date.now());
   useEffect(() => {
     const id = window.setInterval(() => setNowTs(Date.now()), 30000);
@@ -696,24 +554,88 @@ export default function App() {
   // overlap guard; hidden tabs skip the roundtrip.
   useEffect(() => {
     if (!ready) return;
+    const controller = new AbortController();
+    const { signal } = controller;
     let inFlight = false;
+    let queued = false;
+    let profilePending = true;
+    let invalidationPending = false;
     const load = () => {
-      if (inFlight || document.hidden) return;
+      if (inFlight || signal.aborted) return;
       inFlight = true;
-      void Promise.all([
-        api<{ team: TeamMember[] }>("/team", auth)
-          .then((data) => setTeam(data.team ?? []))
-          .catch(() => {}),
-        api<{ colleagues: Colleague[] }>("/colleagues", auth)
-          .then((data) => setColleagues(data.colleagues ?? []))
-          .catch(() => {}),
-      ]).finally(() => {
+      void Promise.resolve().then(async () => {
+        if (signal.aborted) return;
+        const refreshProfile = profilePending;
+        profilePending = false;
+        queued = false;
+        if (invalidationPending) {
+          invalidationPending = false;
+          setRatingInvalidation((value) => value + 1);
+        }
+        await Promise.all([
+          api<{ team: TeamMember[] }>("/team", auth, { signal })
+            .then((data) => {
+              if (signal.aborted) return;
+              const members = data.team ?? [];
+              setTeam(members);
+
+            })
+            .catch(() => {}),
+          api<{ colleagues: Colleague[] }>("/colleagues", auth, { signal })
+            .then((data) => !signal.aborted && setColleagues(data.colleagues ?? []))
+            .catch(() => {}),
+          refreshProfile ? api<OperatorProfile>("/me", auth, { signal })
+            .then((data) => {
+              if (signal.aborted) return;
+              setProfile(data);
+              setOperatorId(data.operator_id);
+              setAlertIdentity({ token: auth.token, operatorId: data.operator_id });
+              if (["OPERATOR", "SUPERVISOR", "ADMIN"].includes(data.role))
+                setOperatorRole(data.role as "OPERATOR" | "SUPERVISOR" | "ADMIN");
+              if (data.role !== "ADMIN") setAdminOpen(false);
+            })
+            .catch((cause) => {
+              if (signal.aborted) return;
+              const status = cause instanceof Error && "status" in cause ? Number(cause.status) : 0;
+              if (status === 401 || status === 403) {
+                controller.abort();
+                sessionStorage.removeItem("support-hub-operator");
+                setAdminOpen(false);
+                setProfile(null);
+                setAuth({ token: "" });
+                setError("Учётная запись отключена");
+                return;
+              }
+              setError(cause instanceof Error ? cause.message : "Не удалось определить оператора");
+            }) : Promise.resolve(),
+        ]);
+      }).finally(() => {
         inFlight = false;
+        if (queued && !signal.aborted) load();
       });
     };
+    invalidateRatings.current = () => {
+      profilePending = true;
+      invalidationPending = true;
+      queued = true;
+      load();
+    };
+    reloadProfile.current = () => {
+      profilePending = true;
+      queued = true;
+      load();
+    };
     load();
-    const id = window.setInterval(load, 5000);
-    return () => window.clearInterval(id);
+    const stagger = [...auth.token].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 4000;
+    const id = window.setInterval(() => {
+      if (!document.hidden) load();
+    }, 15000 + stagger);
+    return () => {
+      controller.abort();
+      invalidateRatings.current = () => {};
+      reloadProfile.current = () => {};
+      window.clearInterval(id);
+    };
   }, [auth, ready]);
   useEffect(() => {
     if (typeof localStorage === "undefined") return;
@@ -728,124 +650,140 @@ export default function App() {
   useEffect(() => {
     operatorIdRef.current = operatorId;
   }, [operatorId]);
+  const updateKbHints = useCallback((articles: KbArticle[]) => {
+    kbVersion.current++;
+    requests.set("/kb", { articles }, 300000);
+    setKbHints((previous) => retainEqual(previous, articles.filter((article) => article.is_active !== false)));
+  }, [requests]);
+  const queueScroll = useRef<HTMLDivElement>(null);
+  const queueAnchor = useRef<{ rows: { element: HTMLElement; offset: number }[]; top: number } | null>(null);
+  const captureQueueScroll = useCallback(() => {
+    const el = queueScroll.current;
+    if (!el || !el.clientHeight) return;
+    const top = el.getBoundingClientRect().top + el.clientTop;
+    const rows = Array.from(el.querySelectorAll<HTMLElement>(".ticket-row"));
+    const first = rows.findIndex(row => queueRowTop(row) + row.getBoundingClientRect().height > top);
+    const ordered = first < 0 ? rows : [...rows.slice(first), ...rows.slice(0, first).reverse()];
+    queueAnchor.current = {
+      rows: ordered.map(element => ({ element, offset: queueRowTop(element) - top })),
+      top: el.scrollTop,
+    };
+  }, []);
+  const queue = useQueue(requests, ready, queueTab, queueGroup, captureQueueScroll);
+  const { refresh: refreshQueue } = queue;
+  useLayoutEffect(() => {
+    queueAnchor.current = null;
+    if (queueScroll.current) queueScroll.current.scrollTop = 0;
+  }, [requests, queueTab, queueGroup]);
+  useLayoutEffect(() => {
+    const el = queueScroll.current;
+    const anchor = queueAnchor.current;
+    if (!el || !anchor || !el.clientHeight) return;
+    const row = anchor.rows.find(item => el.contains(item.element));
+    if (row) {
+      const delta = queueRowTop(row.element) - el.getBoundingClientRect().top - el.clientTop - row.offset;
+      if (Math.abs(delta) >= 1) el.scrollTop += delta;
+    } else el.scrollTop = anchor.top;
+    captureQueueScroll();
+  }, [queue.tickets, teamOpen, historyPage, userHistoryKey, kbLibraryOpen, mobile, captureQueueScroll]);
+  useEffect(() => {
+    ticketsRef.current = queue.tickets;
+  }, [queue.tickets]);
   const loadQueue = useCallback(async () => {
     if (!ready) return;
+    const scope = requestScope.current;
     try {
-      const data = await api<{ tickets: Ticket[] }>("/tickets?limit=200", auth);
-      ticketsRef.current = data.tickets;
-      setTickets(data.tickets);
-      setError("");
+      await refreshQueue();
+      if (scope !== requestScope.current) return;
       // Owner (2026-11-23, plan item 8): knowledge base for the composer
       // hints — a nicety, never a failure. Feeds kbHints ONLY; the KB
       // page list is managed by the page itself.
-      void api<{ articles: KbArticle[] }>("/kb", auth)
-        // Owner (2026-11-26): a stub/odd response without `articles` used to
-        // setKbArticles(undefined) and crash the whole render.
-        .then((kb) => setKbHints(kb.articles ?? []))
+      const version = kbVersion.current;
+      void requests.get<{ articles: KbArticle[] }>("/kb", 300000)
+        .then((kb) => {
+          if (scope === requestScope.current && version === kbVersion.current)
+            setKbHints((previous) => retainEqual(previous, (kb.articles ?? []).filter((article) => article.is_active !== false)));
+        })
         .catch(() => undefined);
-      const selected = selectedRef.current
-        ? data.tickets.find((t) => t.ticket_id === selectedRef.current)
-        : null;
-      if (selectedRef.current && !selected) {
-        // Owner (2026-11-18): when the chat leaves the queue (e.g. the
-        // operator went on lunch), the open dialog and the details panel
-        // must close too. Clear the ref synchronously, otherwise the
-        // trailing sync() reloads the released ticket and re-opens it.
-        selectedRef.current = null;
-        setSelectedId(null);
-        setCurrent(null);
-        setNotes([]);
-      } else if (
-        selected &&
-        selected.assignee_id &&
-        operatorIdRef.current &&
-        selected.assignee_id !== operatorIdRef.current &&
-        // Owner (2026-11-25): an invited specialist KEEPS the dialog open —
-        // the assignee is someone else on purpose, that is not a steal.
-        !selected.is_specialist
-      ) {
-        // Owner (2026-11-18): the AI handed the chat off and it was routed
-        // to another operator (or another operator claimed the unassigned
-        // chat). The chat left MY visible queue — close dialog + details.
-        selectedRef.current = null;
-        setSelectedId(null);
-        setCurrent(null);
-        setNotes([]);
-        setToast("Обращение взял другой оператор");
-      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Не удалось загрузить очередь");
+      if (scope === requestScope.current)
+        setError(e instanceof Error ? e.message : "Не удалось загрузить очередь");
     }
-  }, [auth, ready]);
+  }, [requests, ready, refreshQueue]);
   // Owner report (2026-11-20): when AD keeps no photo the avatar falls back
   // to the Tag profile image (the same picture the colleague sees in chat).
-  const ensureTagAvatar = async (userId: string) => {
-    if (tagAvatarsRef.current[userId]) return;
+  const ensureTagAvatar = useCallback(async (userId: string, signal?: AbortSignal) => {
+    if (tagAvatarsRef.current[userId] || signal?.aborted) return;
+    const scope = requestScope.current;
     try {
       const response = await fetch(`/api/v1/operator/users/${userId}/tag-avatar`, {
         headers: { Authorization: `Bearer ${auth.token}` },
+        signal,
       });
-      if (!response.ok) return;
-      tagAvatarsRef.current[userId] = URL.createObjectURL(await response.blob());
+      if (!response.ok || signal?.aborted) return;
+      const blob = await response.blob();
+      if (scope !== requestScope.current || signal?.aborted) return;
+      tagAvatarsRef.current[userId] = URL.createObjectURL(blob);
       setTagAvatars({ ...tagAvatarsRef.current });
     } catch {
       // no Tag avatar either — initials stay
     }
-  };
-  const loadAdInfo = async (userId: string) => {
+  }, [auth.token]);
+  const loadAdInfo = useCallback(async (userId: string, isCurrent: () => boolean, signal?: AbortSignal) => {
     // Employee card (P-29): graceful degradation - on any failure the
     // details panel shows the plain user block.
     // Perf/UX (2026-11-17): a slow answer for the PREVIOUS ticket must not
     // overwrite the card of the currently selected one.
     try {
-      // Owner (2026-11-17): the panel card is fetched FRESH (force bypasses
-      // the 24h cache) — position/department changes show up immediately.
-      // When AD is unreachable the endpoint gracefully returns the cached
-      // organizational copy.
-      const info = await api<AdInfo>(
-        `/users/${userId}/ad-info?force=true`,
-        auth,
-      );
-      if (adUserRef.current !== userId) return;
+      const info = await requests.get<AdInfo>(`/users/${userId}/ad-info`, AD_INFO_CACHE_MS, signal);
+      if (!isCurrent() || adUserRef.current !== userId) return;
       setAdInfo(info);
       adInfoReadyRef.current = userId;
       setAdInfoReadyFor(userId);
       if (info.available && info.photo_url && !adPhotosRef.current[userId]) {
         const response = await fetch(info.photo_url, {
           headers: { Authorization: `Bearer ${auth.token}` },
+          signal,
         });
-        if (response.ok) {
+        if (response.ok && !signal?.aborted) {
           const blob = await response.blob();
+          if (!isCurrent() || signal?.aborted) return;
           adPhotosRef.current[userId] = URL.createObjectURL(blob);
           setAdPhotos({ ...adPhotosRef.current });
         }
       }
-      if (!adPhotosRef.current[userId]) void ensureTagAvatar(userId);
-    } catch {
+      if (!adPhotosRef.current[userId]) void ensureTagAvatar(userId, signal);
+    } catch (cause) {
+      if (isAbortError(cause) || !isCurrent()) return;
       if (adUserRef.current === userId) {
         setAdInfo(null);
         adInfoReadyRef.current = userId;
         setAdInfoReadyFor(userId);
       }
-      void ensureTagAvatar(userId);
+      void ensureTagAvatar(userId, signal);
     }
-  };
+  }, [requests, auth.token, ensureTagAvatar]);
   // Owner (2026-11-17): manual refresh — bypasses the 24h cache so a
   // promoted / moved / renamed employee shows up immediately.
   const refreshAdInfo = async (userId: string) => {
     if (adRefreshing) return;
+    const scope = requestScope.current;
+    const selection = selectionVersion.current;
+    const isCurrent = () => scope === requestScope.current && selection === selectionVersion.current && adUserRef.current === userId;
     setAdRefreshing(true);
     try {
       const info = await api<AdInfo>(
         `/users/${userId}/ad-info?force=true`,
         auth,
+        { signal: chatAbort.current.signal },
       );
-      if (adUserRef.current !== userId) return;
+      requests.set(`/users/${userId}/ad-info`, info, AD_INFO_CACHE_MS);
+      if (!isCurrent()) return;
       setAdInfo(info);
       // Owner (2026-11-20): success only when AD actually returned a card;
       // otherwise say WHY nothing changed.
       setToast(
-        info.available
+        info.available && !info.refresh_error
           ? "Данные обновлены из AD"
           : adRefreshErrors[info.refresh_error ?? ""] ??
               "AD не вернул данные",
@@ -853,23 +791,31 @@ export default function App() {
       if (info.available && info.photo_url && !adPhotosRef.current[userId]) {
         const response = await fetch(info.photo_url, {
           headers: { Authorization: `Bearer ${auth.token}` },
+          signal: chatAbort.current.signal,
         });
-        if (response.ok) {
+        if (response.ok && !chatAbort.current.signal.aborted) {
           const blob = await response.blob();
+          if (!isCurrent()) return;
           adPhotosRef.current[userId] = URL.createObjectURL(blob);
           setAdPhotos({ ...adPhotosRef.current });
         }
       }
-      if (!adPhotosRef.current[userId]) void ensureTagAvatar(userId);
+      if (!adPhotosRef.current[userId]) void ensureTagAvatar(userId, chatAbort.current.signal);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Не удалось обновить из AD");
+      if (isCurrent() && !isAbortError(e)) setError(e instanceof Error ? e.message : "Не удалось обновить из AD");
     } finally {
-      setAdRefreshing(false);
+      if (scope === requestScope.current) setAdRefreshing(false);
     }
   };
   const loadTicket = useCallback(
-    async (id: string) => {
-      if (!ready) return;
+    async (id: string, includeSidebar = true) => {
+      if (!ready || selectedRef.current !== id) return;
+      const request = ++ticketRequest.current;
+      const mutation = mutationVersions.current.get(id);
+      const scope = requestScope.current;
+      const selection = selectionVersion.current;
+      const isCurrent = () => scope === requestScope.current &&
+        request === ticketRequest.current && selection === selectionVersion.current && selectedRef.current === id;
       // Owner (2026-11-17): a background refresh of the OPEN ticket must not
       // flash the loading state — that collapsed the history and threw the
       // scroll to the top on every incoming message.
@@ -877,100 +823,169 @@ export default function App() {
       const switching = detailsTicketRef.current !== id;
       detailsTicketRef.current = id;
       if (switching) setDetailsStale(true);
+      const parent = chatAbort.current.signal;
       try {
-        const ticket = await api<Ticket>(`/tickets/${id}`, auth);
+        const ticket = await requests.get<Ticket>(`/tickets/${id}`, 0, parent);
+        if (!isCurrent() || mutation !== mutationVersions.current.get(id)) return;
+        const reassigned = ticket.assignee_id && operatorIdRef.current &&
+          ticket.assignee_id !== operatorIdRef.current && !ticket.is_specialist;
+        if (["RESOLVED", "CLOSED"].includes(ticket.status) && !reassigned && resolveTargetRef.current?.ticketId === id) return;
+        if (["RESOLVED", "CLOSED"].includes(ticket.status) || reassigned) {
+          selectionVersion.current++;
+          replaceChatRequest();
+          selectedRef.current = null;
+          setSelectedId(null);
+          setCurrent(null);
+          setNotes([]);
+          setLoading(false);
+          setDetailsStale(false);
+          setToast(reassigned ? "Обращение взял другой оператор" : "Диалог закрыт");
+          return;
+        }
         adUserRef.current = ticket.user_id;
         if (adInfoReadyRef.current !== ticket.user_id) setAdInfoReadyFor(null);
-        const [noteData, categoryData, historyData, pastData, tagData] =
-          await Promise.all([
-            api<{ notes: Note[] }>(
-              `/conversations/${ticket.conversation_id}/notes`,
-              auth,
-            ),
-            api<{ categories: Category[] }>("/categories", auth),
-            api<{ events: AssignmentEvent[] }>(
-              `/tickets/${id}/assignment-history`,
-              auth,
-            ),
-            api<{ tickets: Ticket[] }>(
-              `/users/${ticket.user_id}/tickets?limit=20`,
-              auth,
-            ),
-            api<{ tags: TicketTag[] }>(`/tickets/${id}/tag-details`, auth),
-          ]);
-        setCurrent(ticket);
-        setNotes(noteData.notes);
-        setCategories(categoryData.categories);
-        setAssignmentHistory(historyData.events);
-        setPreviousTickets(
-          pastData.tickets.filter(
-            (item) => item.ticket_id !== ticket.ticket_id,
-          ),
-        );
-        setTicketTags(tagData.tags);
-        // Owner (2026-11-18): a ticket closed by the session timeout must
-        // leave the OPEN workspace immediately, not on the next refresh.
-        if (ticket.status === "CLOSED") {
-          setSelectedId(null);
-          setToast("Диалог закрыт: время сессии ограничено (3 часа)");
+        currentIdRef.current = id;
+        setCurrent((previous) => {
+          if (previous?.ticket_id !== id) return { ...ticket, messages: mergeMessages([], ticket.messages) };
+          const messages = mergeMessages(previous.messages, ticket.messages);
+          return retainEqual(previous, { ...ticket, messages: retainEqual(previous.messages, messages) });
+        });
+        setLoading(false);
+        setError("");
+        if (!includeSidebar || parent.aborted || !isCurrent()) {
+          setDetailsStale(false);
+          return;
         }
+        const side = bindSignal(chatAbort.current.signal);
+        const sideRead = <T,>(path: string, ttl = 0) => requests.get<T>(path, ttl, side.signal);
+        const sidebarCurrent = () => scope === requestScope.current &&
+          selection === selectionVersion.current && selectedRef.current === id && !side.signal.aborted;
+        const sidebar = [
+          sideRead<{ notes: Note[] }>(`/conversations/${ticket.conversation_id}/notes`).then(data => {
+            if (!sidebarCurrent()) return;
+            setNotes(previous => {
+              const merged = new Map(previous.map(note => [note.note_id, note]));
+              for (const note of data.notes) {
+                const existing = merged.get(note.note_id);
+                merged.set(note.note_id, { ...note, author_name: note.author_name?.trim() || existing?.author_name });
+              }
+              return retainEqual(previous, [...merged.values()]);
+            });
+          }),
+          sideRead<{ categories: Category[] }>("/categories", 300000).then(data => {
+            if (sidebarCurrent()) setCategories(data.categories);
+          }),
+          sideRead<{ events: AssignmentEvent[] }>(`/tickets/${id}/assignment-history`).then(data => {
+            if (sidebarCurrent()) setAssignmentHistory(data.events);
+          }),
+          sideRead<{ tags: TicketTag[] }>(`/tickets/${id}/tag-details`).then(data => {
+            if (sidebarCurrent()) setTicketTags(data.tags);
+          }),
+        ];
         // Owner (2026-11-18): the AD card is fetched once per user (switch /
         // manual refresh); background syncs skip the LDAP round-trip — it
         // made every live update feel frozen for a second.
         if (adInfoReadyRef.current !== ticket.user_id)
-          await loadAdInfo(ticket.user_id);
-        if (switching) setDetailsStale(false);
-        setError("");
+          sidebar.push(loadAdInfo(ticket.user_id, sidebarCurrent, side.signal));
+        void Promise.all(sidebar).catch(() => undefined).finally(() => side.stop());
+        setDetailsStale(false);
       } catch (e) {
-        setError(
-          e instanceof Error ? e.message : "Не удалось загрузить обращение",
+        if (isCurrent()) setError(
+          isAbortError(e) || !(e instanceof Error) ? "Не удалось загрузить обращение" : e.message,
         );
       } finally {
-        setLoading(false);
+        if (isCurrent()) setLoading(false);
       }
     },
-    [auth, ready],
+    [requests, ready, loadAdInfo],
   );
-  const sync = useCallback(async () => {
-    // Perf (2026-11-17): overlapping syncs (WS bursts + reconnects) used to
-    // fire parallel /tickets?limit=200 storms; serialize and coalesce.
-    if (syncInFlight.current) {
-      syncQueued.current = true;
+  const refreshTicketMetadata = useCallback(async (id: string) => {
+    if (!ready || selectedRef.current !== id) return;
+    const scope = requestScope.current;
+    const selection = selectionVersion.current;
+    const existing = metadataRefresh.current;
+    if (existing?.id === id && existing.scope === scope && existing.selection === selection) {
+      existing.queued = true;
       return;
     }
-    syncInFlight.current = true;
+    const refresh = { id, scope, selection, queued: false };
+    metadataRefresh.current = refresh;
+    const isCurrent = () => scope === requestScope.current && selection === selectionVersion.current && selectedRef.current === id;
     try {
-      await loadQueue();
-      if (selectedRef.current) await loadTicket(selectedRef.current);
+      do {
+        refresh.queued = false;
+        requests.invalidate(`/tickets/${id}`);
+        await loadTicket(id, false);
+      } while (refresh.queued && isCurrent());
     } finally {
-      syncInFlight.current = false;
-      if (syncQueued.current) {
-        syncQueued.current = false;
-        scheduleSync();
-      }
+      if (metadataRefresh.current === refresh) metadataRefresh.current = null;
     }
+  }, [ready, requests, loadTicket]);
+  const refreshMessages = useCallback(async (id: string) => {
+    if (!ready || selectedRef.current !== id) return;
+    const scope = requestScope.current;
+    const selection = selectionVersion.current;
+    const existing = messageRefresh.current;
+    if (existing?.id === id && existing.scope === scope && existing.selection === selection) {
+      existing.queued = true;
+      return;
+    }
+    const refresh = { id, scope, selection, queued: false };
+    messageRefresh.current = refresh;
+    const isCurrent = () => scope === requestScope.current && selection === selectionVersion.current && selectedRef.current === id;
+    const bound = bindSignal(chatAbort.current.signal);
+    try {
+      do {
+        refresh.queued = false;
+        const data = await api<{ messages: Message[] }>(`/tickets/${id}/messages?limit=100`, auth, { signal: bound.signal });
+        if (!isCurrent()) return;
+        setCurrent(previous => previous?.ticket_id === id
+          ? retainEqual(previous, { ...previous, messages: mergeMessages(previous.messages, data.messages) }) : previous);
+      } while (refresh.queued && isCurrent());
+    } catch (cause) {
+      if (isCurrent() && !isAbortError(cause)) setError(cause instanceof Error ? cause.message : "Не удалось обновить сообщения");
+    } finally {
+      bound.stop();
+      if (messageRefresh.current === refresh) messageRefresh.current = null;
+    }
+  }, [auth, ready]);
+  const sync = useCallback((includeTicket = true) => {
+    syncTicketQueued.current ||= includeTicket;
+    window.clearTimeout(syncTimer.current);
+    syncTimer.current = 0;
+    if (syncInFlight.current) {
+      syncQueued.current = true;
+      return syncInFlight.current;
+    }
+    const scope = requestScope.current;
+    const selection = selectionVersion.current;
+    const selected = selectedRef.current;
+    syncQueued.current = false;
+    const updateTicket = syncTicketQueued.current;
+    syncTicketQueued.current = false;
+    const pending = Promise.resolve().then(async () => {
+      if (scope !== requestScope.current || selection !== selectionVersion.current) return;
+      await Promise.all([
+        loadQueue(),
+        updateTicket && selected && selectedRef.current === selected ? loadTicket(selected) : Promise.resolve(),
+      ]);
+    }).finally(() => {
+      if (syncInFlight.current !== pending) return;
+      syncInFlight.current = null;
+      if (syncQueued.current && scope === requestScope.current) {
+        syncQueued.current = false;
+        scheduleSync(false);
+      }
+    });
+    syncInFlight.current = pending;
+    return pending;
   }, [loadQueue, loadTicket, scheduleSync]);
   useEffect(() => {
-    syncRef.current = () => void sync();
+    syncRef.current = () => void sync(false);
   }, [sync]);
   useEffect(() => {
     if (ready) void loadQueue();
   }, [ready, loadQueue]);
-  useEffect(() => {
-    if (ready)
-      void api<OperatorProfile>("/me", auth)
-        .then((data) => {
-          setProfile(data);
-          setOperatorId(data.operator_id);
-          if (["OPERATOR", "SUPERVISOR", "ADMIN"].includes(data.role))
-            setOperatorRole(data.role as "OPERATOR" | "SUPERVISOR" | "ADMIN");
-        })
-        .catch((e) =>
-          setError(
-            e instanceof Error ? e.message : "Не удалось определить оператора",
-          ),
-        );
-  }, [auth, ready]);
   useEffect(() => {
     // Own AD photo for the session footer avatar (absent -> initials).
     if (!ready) return;
@@ -1026,10 +1041,6 @@ export default function App() {
     }
   }, [selectedId, loadTicket]);
   useEffect(() => {
-    if (history.current)
-      history.current.scrollTop = history.current.scrollHeight;
-  }, [current?.messages?.length, notes.length]);
-  useEffect(() => {
     if (!toast) return;
     const t = window.setTimeout(() => setToast(""), 3200);
     return () => clearTimeout(t);
@@ -1037,6 +1048,17 @@ export default function App() {
   useEffect(() => {
     if (!ready) return;
     let stopped = false;
+    const seenRatings = new Set<string>();
+    const seenChatEvents = new Set<string>();
+    const seenNotifications = new Set<string>();
+    const seenAlerts = new Set<string>();
+    let legacyAlertSequence = 0;
+    const firstAlert = (key: string) => {
+      if (seenAlerts.has(key)) return false;
+      seenAlerts.add(key);
+      if (seenAlerts.size > 512) seenAlerts.delete(seenAlerts.values().next().value!);
+      return true;
+    };
     const connect = () => {
       if (stopped) return;
       const scheme = location.protocol === "https:" ? "wss:" : "ws:";
@@ -1046,42 +1068,163 @@ export default function App() {
       socket.current = ws;
       ws.onopen = () => {};
       ws.onmessage = (e) => {
+        if (stopped || socket.current !== ws) return;
         try {
           const v = JSON.parse(e.data);
-          if (v.type !== "ready" && v.type !== "ping") {
+          if (v.type === "operator.idle_warning") {
+            if (operatorIdRef.current && v.payload?.operator_id === operatorIdRef.current) window.dispatchEvent(new Event("operator.idle_warning"));
+            return;
+          }
+          if (v.type === "operator.alert") {
+            const payload = v.payload;
+            if (!operatorIdRef.current || payload?.operator_id !== operatorIdRef.current ||
+              typeof payload.alert_id !== "string" || !payload.alert_id || payload.alert_id.length > 256 ||
+              typeof payload.ticket_id !== "string" || !payload.ticket_id ||
+              typeof payload.conversation_id !== "string" || !payload.conversation_id ||
+              !["message.received", "ticket.assigned", "ticket.transferred", "assignment.fulfilled"].includes(payload.kind) ||
+              !firstAlert(payload.alert_id)) return;
+            notifyAlert(payload);
+            if (!queueViewRef.current) setQueueUnseen(previous => previous.has(payload.ticket_id) ? previous : new Set(previous).add(payload.ticket_id));
+            setToast(payload.kind === "message.received" ? "Новое сообщение от пользователя" : "Вам назначено обращение");
             scheduleSync();
-            // Owner (2026-11-18): toast names the person and only fires for
-            // user messages. The event payload is nested ("payload"), the
-            // flat v.conversation_id never existed.
-            if (v.type === "message.user_received") {
-              playPing();
+            return;
+          }
+          if (v.type === "notifications.changed") {
+            if (!operatorIdRef.current || v.payload?.operator_id !== operatorIdRef.current) return;
+            if (typeof v.event_id === "string") {
+              if (seenNotifications.has(v.event_id)) return;
+              seenNotifications.add(v.event_id);
+              if (seenNotifications.size > 512) seenNotifications.delete(seenNotifications.values().next().value!);
+            }
+            notificationStoreRef.current.invalidate();
+            return;
+          }
+          if (v.type === "operator.changed") {
+            if (!operatorIdRef.current || v.payload?.operator_id !== operatorIdRef.current) return;
+            reloadProfile.current();
+            setTeamRefreshKey(value => value + 1);
+            return;
+          }
+          if (v.type === "message.created" || v.type === "specialist.left") {
+            if (typeof v.event_id === "string") {
+              if (seenChatEvents.has(v.event_id)) return;
+              seenChatEvents.add(v.event_id);
+              if (seenChatEvents.size > 512) seenChatEvents.delete(seenChatEvents.values().next().value!);
+            }
+            const payload = v.payload;
+            const ownDepartureNotice = v.type === "specialist.left" &&
+              payload?.operator_id === operatorIdRef.current && payload?.specialist_id !== operatorIdRef.current;
+            if (v.type === "specialist.left" && !ownDepartureNotice) return;
+            setTeamRefreshKey(value => value + 1);
+            if (ownDepartureNotice) setToast(`${payload.specialist_name || "Специалист"} покинул чат #${payload.ticket_id}`);
+            const selected = selectedRef.current;
+            if (selected && payload?.ticket_id === selected &&
+              (!currentRef.current || currentRef.current.conversation_id === payload.conversation_id)) {
+              void refreshMessages(selected);
+              if (ownDepartureNotice) {
+                requests.invalidate(`/tickets/${selected}`);
+                void loadTicket(selected);
+              } else void refreshTicketMetadata(selected);
+            }
+            scheduleSync(false);
+            return;
+          }
+          if (v.type === "ready") {
+            notificationStoreRef.current.invalidate();
+            requests.invalidate("/kb");
+            requests.invalidate("/categories");
+            kbVersion.current++;
+            invalidateRatings.current();
+            setInteractionReady(value => value + 1);
+            scheduleSync();
+          }
+          if (v.type === "tickets.changed" && v.payload?.reason === "interaction_rating.created") {
+            if (typeof v.event_id === "string") {
+              if (seenRatings.has(v.event_id)) return;
+              seenRatings.add(v.event_id);
+              if (seenRatings.size > 512) seenRatings.delete(seenRatings.values().next().value!);
+            }
+            setTeamRefreshKey(value => value + 1);
+            const userId = v.payload.user_id;
+            if (typeof userId === "string" && interactionUsers.current.has(userId))
+              setInteractionRevisions(previous => ({ ...previous, [userId]: (previous[userId] ?? 0) + 1 }));
+            return;
+          }
+          if (String(v.type).startsWith("kb.") || String(v.payload?.reason).startsWith("kb.")) {
+            requests.invalidate("/kb");
+            kbVersion.current++;
+            if (String(v.type).startsWith("kb.article.") || v.type === "kb.folder.changed")
+              window.dispatchEvent(new CustomEvent(KB_LIVE_EVENT, { detail: { type: v.type, payload: v.payload ?? {}, self: !!operatorIdRef.current && v.payload?.actor_id === operatorIdRef.current } }));
+          }
+          if (String(v.type).startsWith("category.") || String(v.payload?.reason).startsWith("category."))
+            requests.invalidate("/categories");
+          if (v.type === "tickets.changed" &&
+            ["rating.created", "rating.review"].includes(v.payload?.reason)) {
+            if (typeof v.event_id === "string") {
+              if (seenRatings.has(v.event_id)) return;
+              seenRatings.add(v.event_id);
+              if (seenRatings.size > 512) seenRatings.delete(seenRatings.values().next().value!);
+            }
+            invalidateRatings.current();
+          }
+           if (v.type === "tickets.changed" && !["rating.created", "rating.review"].includes(v.payload?.reason))
+             setTeamRefreshKey(value => value + 1);
+           const conversationId = v.payload?.conversation_id;
+            const known = typeof conversationId === "string"
+              ? ticketsRef.current.find((item) => item.conversation_id === conversationId)
+              : undefined;
+            const affectsQueue = v.type !== "message.user_received" && v.type !== "message.created"
+              || !known
+              || known.assignee_id === operatorIdRef.current
+              || known.is_specialist
+              || !known.assignee_id
+              || known.ticket_id === currentIdRef.current;
+            if (v.type !== "ready" && v.type !== "ping" && affectsQueue) scheduleSync();
+            // Owner (2026-12-08, battle-bot report): the ping and the "новое
+            // сообщение" toast fire ONLY when the chat is the operator's own
+            // (assigned to them or they are a specialist) — messages users
+            // write to the AI stage must stay silent for everyone else.
+            if (v.type === "message.user_received" && v.payload?.alerts_emitted !== true) {
               const sender = ticketsRef.current.find(
                 (item) => item.conversation_id === v.payload?.conversation_id,
               );
-              setToast(
-                sender?.user_name
-                  ? `Новое сообщение: ${shortFio(sender.user_name)}`
-                  : "Новое сообщение от пользователя",
-              );
+              const mine = !!sender && !!operatorIdRef.current &&
+                (sender.assignee_id === operatorIdRef.current || sender.is_specialist);
+              const key = typeof v.payload?.message_id === "string"
+                ? `message:${v.payload.message_id}:${operatorIdRef.current}`
+                : `legacy:${v.event_id ?? ++legacyAlertSequence}`;
+              if (mine && firstAlert(key)) {
+                notifyAlert({ alert_id: key, kind: "message.received", ticket_id: sender!.ticket_id, conversation_id: sender!.conversation_id });
+                if (!queueViewRef.current) {
+                  const ticketId = sender!.ticket_id;
+                  setQueueUnseen((previous) => previous.has(ticketId) ? previous : new Set(previous).add(ticketId));
+                }
+                setToast(
+                  sender!.user_name
+                    ? `Новое сообщение: ${shortFio(sender!.user_name)}`
+                    : "Новое сообщение от пользователя",
+                );
+              }
             }
             // Owner (2026-11-25): the invitee learns about the invitation
             // right away — a personal toast (payload carries operator_id).
             if (
               v.type === "specialist.invited" &&
-              v.payload?.operator_id === operatorIdRef.current
+              !!operatorIdRef.current && v.payload?.operator_id === operatorIdRef.current
             ) {
-              playPing();
+              const key = `invitation:${v.event_id ?? ++legacyAlertSequence}`;
+              if (!firstAlert(key)) return;
+              notifyAlert({ alert_id: key, kind: "specialist.invited", ticket_id: v.payload.ticket_id, conversation_id: v.payload.conversation_id });
               setToast(
-                `${v.payload.invited_by || "Коллега"} пригласил вас специалистом в чат #${shortId(v.payload.ticket_id)}`,
+                `${v.payload.invited_by || "Коллега"} пригласил вас специалистом в чат #${v.payload.ticket_id}`,
               );
             }
-          }
         } catch {
           scheduleSync();
         }
       };
       ws.onclose = () => {
-        if (!stopped)
+        if (!stopped && socket.current === ws)
           retry.current = window.setTimeout(() => {
             scheduleSync();
             connect();
@@ -1092,122 +1235,29 @@ export default function App() {
     connect();
     // Owner (2026-11-18): safety poll — even if the WS silently dies behind
     // the dev proxy, the workspace self-heals every 15 s.
-    const poll = window.setInterval(() => scheduleSync(), 15000);
+    const poll = window.setInterval(() => {
+      if (!document.hidden) scheduleSync();
+    }, 15000);
     return () => {
       stopped = true;
       window.clearInterval(poll);
+      window.clearTimeout(syncTimer.current);
+      syncTimer.current = 0;
       clearTimeout(retry.current);
       socket.current?.close();
       socket.current = null;
     };
-  }, [auth.token, ready, sync, scheduleSync]);
-  // Virtualization-lite (perf round 2026-11-17): render the queue windowed
-  // — a full 200-row list is mounted only when the operator actually scrolls.
+  }, [auth.token, ready, requests, scheduleSync, refreshMessages, refreshTicketMetadata, loadTicket, notifyAlert]);
+  const wasAdminOpen = useRef(false);
   useEffect(() => {
-    setVisibleCount(100);
-  }, [queueTab, queueGroup]);
-  const columns = useMemo(() => {
-    const active = tickets.filter(
-      (t) => t.status !== "RESOLVED" && t.status !== "CLOSED",
-    );
-    // Owner (2026-11-23, plan item 7): invited specialist chats land in
-    // "Мои" too — the specialist works with them like the assignee, but
-    // they are NOT counted in the routing load (no assignee change).
-    // Owner (2026-11-25): invited chats get their OWN group — "Приглашённые"
-    // — the assignee's "В работе"/"Ожидают" stay untouched.
-    const mine = active.filter((t) => t.assignee_id === operatorId);
-    const invited = active.filter(
-      (t) => t.is_specialist && t.assignee_id !== operatorId,
-    );
-    // Owner (2026-11-18): a ticket claimed from the queue is in work even
-    // before the first reply — status stays NEW until the user writes again,
-    // and it must not fall out of "В работе".
-    const mineWorking = mine.filter(
-      (t) => t.status === "OPEN" || t.status === "NEW",
-    );
-    const mineWaiting = mine.filter((t) => t.status === "PENDING_USER");
-    // Owner (2026-11-18): "Мои обращения" holds exactly two states — "В
-    // работе" and "Ожидают пользователя"; the AI stage is not the
-    // operator's business and never shows here. In the QUEUE the AI group
-    // stays ("Обработка ИИ"), so unassigned must exclude AI_PROCESSING —
-    // otherwise those tickets render twice in "Все обращения".
-    const unassigned = active.filter(
-      (t) => !t.assignee_id && t.status !== "AI_PROCESSING",
-    );
-    const ai = active.filter((t) => t.status === "AI_PROCESSING");
-    return {
-      mineWorking,
-      mineWaiting,
-      mineInvited: invited,
-      mineAll: [...mineWorking, ...mineWaiting],
-      queueUnassigned: unassigned,
-      queueAI: ai,
-      queueAll: [...unassigned, ...ai],
-    };
-  }, [tickets, operatorId]);
-  // Owner (2026-11-23, plan item 6): download the search results as .xlsx —
-  // the same filters as runHistorySearch, minus the 100-row page limit.
-  const exportHistory = async () => {
-    const q = new URLSearchParams({ limit: "5000" });
-    if (historyFilters.from) q.set("created_from", `${historyFilters.from}T00:00:00`);
-    if (historyFilters.to) q.set("created_to", `${historyFilters.to}T23:59:59.999`);
-    const query = historyFilters.query.trim();
-    if (query) {
-      if (historyFilters.searchType === "text") q.set("text", query);
-      else if (historyFilters.searchType === "id") q.set("q", query);
-      else q.set("user", query);
+    if (wasAdminOpen.current && !adminOpen) {
+      requests.invalidate("/categories");
+      requests.invalidate("/kb");
+      kbVersion.current++;
+      scheduleSync();
     }
-    if (historyFilters.operator === "me") q.set("assignee", "me");
-    else if (historyFilters.operator === "unassigned") q.set("assignee", "unassigned");
-    else if (historyFilters.operator) q.set("assignee", historyFilters.operator);
-    const response = await fetch(`/api/v1/operator/tickets/export.xlsx?${q}`, {
-      headers: { Authorization: `Bearer ${auth.token}` },
-    });
-    if (!response.ok) throw new Error("Не удалось выгрузить Excel");
-    const blob = await response.blob();
-    const disposition = response.headers.get("Content-Disposition") || "";
-    const match = /filename="([^"]+)"/.exec(disposition);
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(blob);
-    link.download = match ? match[1] : "tickets_export.xlsx";
-    link.click();
-    URL.revokeObjectURL(link.href);
-  };
-  const runHistorySearch = async () => {
-    setHistoryLoading(true);
-    setHistorySearched(true);
-    try {
-      const q = new URLSearchParams({ limit: "100" });
-      if (historyFilters.from) q.set("created_from", `${historyFilters.from}T00:00:00`);
-      if (historyFilters.to) q.set("created_to", `${historyFilters.to}T23:59:59.999`);
-      const query = historyFilters.query.trim();
-      if (query) {
-        if (historyFilters.searchType === "text") q.set("text", query);
-        else if (historyFilters.searchType === "id") q.set("q", query);
-        else q.set("user", query);
-      }
-      if (historyFilters.operator === "me") q.set("assignee", "me");
-      else if (historyFilters.operator === "unassigned") q.set("assignee", "unassigned");
-      else if (historyFilters.operator) q.set("assignee", historyFilters.operator);
-      const data = await api<{ tickets: Ticket[] }>(`/tickets?${q}`, auth);
-      setHistoryResults(data.tickets);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Не удалось выполнить поиск");
-    } finally {
-      setHistoryLoading(false);
-    }
-  };
-  // Owner (2026-11-17): the groups table is filterable (magnifier input).
-  const adGroupsFiltered = useMemo(() => {
-    const groups = adDetail?.groups ?? [];
-    const query = adGroupQuery.trim().toLowerCase();
-    if (!query) return groups;
-    return groups.filter(
-      (group) =>
-        group.name.toLowerCase().includes(query) ||
-        (group.description || "").toLowerCase().includes(query),
-    );
-  }, [adDetail, adGroupQuery]);
+    wasAdminOpen.current = adminOpen;
+  }, [adminOpen, requests, scheduleSync]);
   const openSlaHistory = async (ticket?: Ticket) => {
     const target = ticket ?? current;
     if (!target) return;
@@ -1224,19 +1274,53 @@ export default function App() {
       );
     }
   };
-  const openAdDetail = async (login: string) => {
-    setAdSearching(true);
+  // The full-details dialog explicitly fetches sensitive account fields that
+  // the organizational-card cache deliberately does not persist.
+  const loadUserDetails = useCallback((userId: string, signal: AbortSignal, force?: boolean) =>
+    api<AdInfo>(
+      `/users/${encodeURIComponent(userId)}/ad-info${force ? "?force=true" : ""}`,
+      { token: auth.token },
+      { signal },
+    ), [auth.token]);
+  const copyAdValue = async (value: string | null | undefined, label: string) => {
+    if (!value) return;
     try {
-      const card = await api<AdSearchResult>(
-        `/ad/user?login=${encodeURIComponent(login)}`,
-        auth,
-      );
-      setAdDetail(card);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Не удалось открыть профиль AD");
-    } finally {
-      setAdSearching(false);
+      await copyPlain(value);
+      setToast(`Скопировано: ${label}`);
+    } catch {
+      setToast("Не удалось скопировать");
     }
+  };
+  // Owner (2026-12-09): a details row is clickable — click copies the value.
+  const adRow = (label: string, value?: string | null) =>
+    value ? (
+      <div
+        role="button"
+        tabIndex={0}
+        title={`Скопировать: ${label}`}
+        onClick={() => void copyAdValue(value, label)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            void copyAdValue(value, label);
+          }
+        }}
+      >
+        <span>{label}</span>
+        {value}
+      </div>
+    ) : null;
+  const openUserDetails = (initialTab: "profile" | "interaction" = "profile") => {
+    if (!current || detailsStale) return;
+    const info = adInfoReadyFor === current.user_id ? adInfo : null;
+    setUserDetails({
+      userId: current.user_id,
+      name: info?.full_name || current.user_name || `Пользователь ${shortId(current.user_id)}`,
+      login: info?.login || current.user_login || undefined,
+      photo: adPhotos[current.user_id] || tagAvatars[current.user_id],
+      token: auth.token,
+      initialTab,
+    });
   };
   // Owner request 2026-11-13: an unassigned chat is read-only for operators -
   // nobody may reply until the ticket has an assignee (grayed, composer off).
@@ -1258,20 +1342,57 @@ export default function App() {
       })),
     ].sort(
       (a, b) =>
-        new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
+        a.kind === "message" && b.kind === "message"
+          ? a.item.sequence_no - b.item.sequence_no
+          : new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
     ),
     [current?.messages, notes],
   );
-  // Owner (2026-11-17): when reading the tail of the history, a new message
-  // scrolls the view down; opening a ticket always lands at the bottom.
-  useEffect(() => {
+  const scrollAnchor = useRef<{ element: HTMLElement; offset: number } | null>(null);
+  const restoredScrollTop = useRef<number | null>(null);
+  const setConversationScroll = useCallback((top: number) => {
     const el = history.current;
-    if (!el || typeof el.scrollTo !== "function") return;
-    el.scrollTo({
-      top: el.scrollHeight,
-      behavior: stickToBottom.current ? "smooth" : "auto",
-    });
-  }, [timeline.length, current?.ticket_id]);
+    if (!el) return;
+    const previous = el.scrollTop;
+    el.scrollTop = top;
+    if (el.scrollTop !== previous) restoredScrollTop.current = el.scrollTop;
+  }, []);
+  const captureScrollAnchor = useCallback(() => {
+    const el = history.current;
+    if (!el) return;
+    const top = el.getBoundingClientRect().top;
+    const element = Array.from(el.querySelectorAll<HTMLElement>(".message-list > article"))
+      .find((item) => item.getBoundingClientRect().bottom > top);
+    scrollAnchor.current = element ? { element, offset: element.getBoundingClientRect().top - top } : null;
+  }, []);
+  const preserveTimelineScroll = useCallback(() => {
+    const el = history.current;
+    if (!el) return;
+    if (stickToBottom.current) setConversationScroll(el.scrollHeight);
+    else {
+      const anchor = scrollAnchor.current;
+      if (anchor && el.contains(anchor.element)) {
+        const delta = anchor.element.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.offset;
+        if (Math.abs(delta) >= 1) setConversationScroll(el.scrollTop + delta);
+      }
+    }
+    captureScrollAnchor();
+  }, [captureScrollAnchor, setConversationScroll]);
+  useLayoutEffect(() => {
+    const el = history.current;
+    if (!el || loading || current?.ticket_id !== selectedId) return;
+    const ids = new Set(timeline.map((entry) => entry.kind === "message" ? `message:${entry.item.message_id}` : `note:${entry.item.note_id}`));
+    const previous = scrollEntries.current;
+    const switched = previous.ticketId !== current?.ticket_id;
+    const added = [...ids].some((id) => !previous.ids.has(id));
+    if (switched || (added && stickToBottom.current)) {
+      stickToBottom.current = true;
+      setConversationScroll(el.scrollHeight);
+    }
+    scrollEntries.current = { ticketId: current?.ticket_id ?? null, ids };
+    if (!switched && !stickToBottom.current) preserveTimelineScroll();
+    else captureScrollAnchor();
+  }, [timeline, current?.ticket_id, selectedId, loading, captureScrollAnchor, setConversationScroll, preserveTimelineScroll]);
   const signIn = async (e: FormEvent) => {
     e.preventDefault();
     if (!draftLogin.trim() || !draftPassword || signingIn) return;
@@ -1338,13 +1459,49 @@ export default function App() {
     },
     [auth.token],
   );
+  const attachmentRequests = useMemo(() => new Map<string, Promise<Blob>>(), [auth.token]);
+  const fetchAttachment = useCallback((attachment: MessageAttachmentInfo) => {
+    const existing = attachmentRequests.get(attachment.id);
+    if (existing) return existing;
+    const pending = fetch(
+      `/api/v1/operator/attachments/${attachment.id}/file`,
+      { headers: { Authorization: `Bearer ${auth.token}` } },
+    ).then((response) => {
+      if (!response.ok) throw Error("Файл недоступен");
+      return response.blob();
+    }).finally(() => {
+      if (attachmentRequests.get(attachment.id) === pending) attachmentRequests.delete(attachment.id);
+    });
+    attachmentRequests.set(attachment.id, pending);
+    return pending;
+  }, [auth.token, attachmentRequests]);
+  const prepareKbArticle = useCallback(
+    async (article: KbArticle, signal: AbortSignal): Promise<File[]> =>
+      Promise.all(article.attachments.map(async (item) => {
+        try {
+          const blob = await attachmentBlob(auth.token, item.attachment_id, signal);
+          return new File([blob], item.file_name, { type: item.mime_type });
+        } catch (cause) {
+          throw new Error(`Не удалось подготовить «${item.file_name}»: ${cause instanceof Error ? cause.message : "ошибка загрузки"}`);
+        }
+      })),
+    [auth.token],
+  );
   const send = useCallback(
     async (
       mode: "reply" | "note",
       body: string,
       files: File[] = [],
     ): Promise<boolean> => {
-      if (!current) return false;
+      if (!current || current.ticket_id !== selectedRef.current) return false;
+      const scope = requestScope.current;
+      const selection = selectionVersion.current;
+      const isCurrent = () => scope === requestScope.current && selection === selectionVersion.current && selectedRef.current === current.ticket_id;
+      const invalidate = () => {
+        mutationVersions.current.set(current.ticket_id, (mutationVersions.current.get(current.ticket_id) ?? 0) + 1);
+        requests.invalidate(`/tickets/${current.ticket_id}`);
+        requests.invalidate(`/conversations/${current.conversation_id}/notes`);
+      };
       try {
         if (mode === "reply") {
           // Owner (2026-11-19): files are uploaded first (pending
@@ -1358,77 +1515,51 @@ export default function App() {
               auth,
               { method: "POST", body: form },
             );
+            if (scope !== requestScope.current) return false;
             attachmentIds.push(uploaded.id);
           }
-          await api(`/tickets/${current.ticket_id}/replies`, auth, {
+          const result = await api<{ message_id: string; ticket_id: string; status: Ticket["status"]; message?: Message }>(`/tickets/${current.ticket_id}/replies`, auth, {
             method: "POST",
             body: JSON.stringify({ text: body, attachment_ids: attachmentIds }),
           });
-          setToast(
-            attachmentIds.length
-              ? `Ответ отправлен (${attachmentIds.length} влож.)`
-              : "Ответ отправлен в очередь доставки",
-          );
+          if (scope !== requestScope.current) return true;
+          invalidate();
+          if (isCurrent()) {
+            setCurrent(previous => previous?.ticket_id === current.ticket_id ? {
+              ...previous,
+              status: result.status ?? previous.status,
+              messages: mergeMessages(previous.messages, result.message ? [result.message] : []),
+            } : previous);
+            setToast("Ответ сохранён в очередь доставки");
+          }
         } else {
-          await api(`/conversations/${current.conversation_id}/notes`, auth, {
+          const note = await api<Note>(`/conversations/${current.conversation_id}/notes`, auth, {
             method: "POST",
             body: JSON.stringify({ body }),
           });
-          setToast("Внутренняя заметка сохранена");
+          if (scope !== requestScope.current) return true;
+          invalidate();
+          if (isCurrent()) {
+            if (note.note_id) setNotes(previous => [...previous.filter(item => item.note_id !== note.note_id), note]);
+            setToast("Внутренняя заметка сохранена");
+          }
         }
-        await sync();
+        if (isCurrent()) {
+          if (history.current) {
+            stickToBottom.current = true;
+            setConversationScroll(history.current.scrollHeight);
+          }
+        }
+        if (selectedRef.current === current.ticket_id) void loadTicket(current.ticket_id);
+        scheduleSync(false);
         return true;
       } catch (e) {
-        setError(e instanceof Error ? e.message : "Отправка не удалась");
+        if (isCurrent()) setError(e instanceof Error ? e.message : "Отправка не удалась");
         return false;
       }
     },
-    [current, auth, sync],
+    [current, auth, requests, loadTicket, scheduleSync, setConversationScroll],
   );
-  const updateCategory = async (categoryId: string) => {
-    if (!current) return;
-    try {
-      await api(`/tickets/${current.ticket_id}/category`, auth, {
-        method: "PATCH",
-        body: JSON.stringify({ category_id: categoryId || null }),
-      });
-      await sync();
-    } catch (cause) {
-      setError(
-        cause instanceof Error
-          ? cause.message
-          : "Не удалось обновить категорию",
-      );
-    }
-  };
-  const action = async (kind: "assign" | "resolve" | "close") => {
-    if (!current) return;
-    try {
-      await api(`/tickets/${current.ticket_id}/${kind}`, auth, {
-        method: "POST",
-        ...(kind === "assign"
-          ? { body: JSON.stringify({ assignee_id: operatorId }) }
-          : {}),
-      });
-      setToast(
-        kind === "assign"
-          ? "Тикет взят в работу"
-          : kind === "resolve"
-            ? "Тикет решён"
-            : "Тикет закрыт",
-      );
-      if (kind !== "assign") {
-        // Owner request 2026-11-13: a resolved/closed chat leaves this
-        // workspace — close the dialog, details and queue selection.
-        setResolveOpen(false);
-        setSelectedId(null);
-        setCurrent(null);
-      }
-      await sync();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Действие не выполнено");
-    }
-  };
   // Owner (2026-11-23, plan item 7): invite a colleague as a specialist —
   // they keep their own voice in the chat and can leave; the user is not
   // notified (unlike a transfer).
@@ -1460,277 +1591,14 @@ export default function App() {
     }
   };
 
-  // Owner (2026-11-25): the KB library in the rail — the same CRUD the
-  // admin panel used to have, for every operator.
-  const kbStamp = (value: string) =>
-    new Intl.DateTimeFormat("ru-RU", {
-      day: "2-digit",
-      month: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-    }).format(new Date(value));
-  const openKbLibrary = () => {
-    setKbLibraryOpen(true);
-    void adminApi<{ articles: KbArticle[] }>("/kb", auth)
-      .then((data) => {
-        setKbArticles(data.articles);
-        // Keep the selection if it survived; otherwise pick the first page
-        // so the pane is never empty on entry.
-        setKbSelectedId((current) =>
-          current && data.articles.some((a) => a.article_id === current)
-            ? current
-            : data.articles[0]?.article_id ?? null,
-        );
-        setKbCreating(false);
-        setKbEditing(null);
-        setKbMode("articles");
-      })
-      .catch(() => undefined);
-    void adminApi<{ articles: KbArticle[] }>("/kb/archive", auth)
-      .then((data) => setKbArchive(data.articles))
-      .catch(() => undefined);
-  };
-  const saveKbArticle = async (event: FormEvent) => {
-    event.preventDefault();
-    try {
-      const article = await adminApi<KbArticle>("/kb", auth, {
-        method: "POST",
-        body: JSON.stringify({ title: kbNewTitle, body: kbNewBody }),
-      });
-      setKbArticles((items) =>
-        [...items, article].sort((a, b) => a.title.localeCompare(b.title, "ru")),
-      );
-      setKbNewTitle("");
-      setKbNewBody("");
-      setKbCreating(false);
-      setKbSelectedId(article.article_id);
-      setToast("Статья добавлена");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Статья не сохранена");
-    }
-  };
-  const updateKbArticle = async (event: FormEvent) => {
-    event.preventDefault();
-    if (!kbEditing) return;
-    try {
-      const updated = await adminApi<KbArticle>(
-        `/kb/${kbEditing.article_id}`,
-        auth,
-        {
-          method: "PUT",
-          body: JSON.stringify({ title: kbEditing.title, body: kbEditing.body }),
-        },
-      );
-      setKbArticles((items) =>
-        items.map((item) =>
-          item.article_id === updated.article_id ? updated : item,
-        ),
-      );
-      setKbEditing(null);
-      setToast("Статья обновлена");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Статья не обновлена");
-    }
-  };
-  const deleteKbArticle = async (article: KbArticle) => {
-    if (
-      !window.confirm(
-        `Удалить статью «${article.title}»? Её можно восстановить в течение 14 дней.`,
-      )
-    )
-      return;
-    try {
-      await adminApi(`/kb/${article.article_id}`, auth, { method: "DELETE" });
-      setKbArticles((items) =>
-        items.filter((item) => item.article_id !== article.article_id),
-      );
-      setKbSelectedId((current) =>
-        current === article.article_id ? null : current,
-      );
-      setKbArchive((items) => [
-        {
-          ...article,
-          deleted_at: new Date().toISOString(),
-          deleted_by: "вы",
-        },
-        ...items,
-      ]);
-      setToast("Статья удалена — 14 дней можно восстановить");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Статья не удалена");
-    }
-  };
-  const restoreKbArticle = async (article: KbArticle) => {
-    try {
-      const restored = await adminApi<KbArticle>(
-        `/kb/${article.article_id}/restore`,
-        auth,
-        { method: "POST" },
-      );
-      setKbArchive((items) =>
-        items.filter((item) => item.article_id !== article.article_id),
-      );
-      setKbArticles((items) =>
-        [...items, restored].sort((a, b) =>
-          a.title.localeCompare(b.title, "ru"),
-        ),
-      );
-      setKbSelectedId(restored.article_id);
-      setToast("Статья восстановлена");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Статья не восстановлена");
-    }
-  };
-  const kbSelected =
-    (kbArticles ?? []).find((article) => article.article_id === kbSelectedId) ??
-    null;
-  // Owner (2026-11-26): 'В текст' inserts the attachment marker at the
-  // textarea cursor (fallback: the end of the text).
-  const kbBodyRef = useRef<HTMLTextAreaElement | null>(null);
-  const insertKbMarker = (attachmentId: string) => {    if (!kbEditing) return;
-    const marker = ` attachment:${attachmentId}`;
-    const el = kbBodyRef.current;
-    const start =
-      el && typeof el.selectionStart === "number"
-        ? el.selectionStart
-        : kbEditing.body.length;
-    const end = el && typeof el.selectionEnd === "number" ? el.selectionEnd : start;
-    const body =
-      kbEditing.body.slice(0, start) + marker + kbEditing.body.slice(end);
-    setKbEditing({ ...kbEditing, body });
-    if (el) {
-      requestAnimationFrame(() => {
-        el.focus();
-        const pos = start + marker.length;
-        el.setSelectionRange(pos, pos);
-      });
-    }
-  };
-  const openKbHistory = async (article: KbArticle) => {
-    setKbHistoryFor(article);
-    setKbHistory([]);
-    try {
-      const data = await adminApi<{ events: KbHistoryEvent[] }>(
-        `/kb/${article.article_id}/history`,
-        auth,
-      );
-      setKbHistory(data.events);
-    } catch {
-      setKbHistory([]);
-    }
-  };
-  const downloadKbAttachment = async (item: KbAttachmentView) => {
-    try {
-      const response = await fetch(
-        `/api/v1/admin/kb/attachments/${item.attachment_id}/file`,
-        { headers: { Authorization: `Bearer ${auth.token}` } },
-      );
-      if (!response.ok) return;
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = item.file_name;
-      link.click();
-      URL.revokeObjectURL(url);
-    } catch {
-      /* download is best-effort */
-    }
-  };
-  const uploadKbFiles = async (
-    article: KbArticle,
-    files: FileList | null,
-  ): Promise<KbAttachmentView[]> => {
-    if (!files || !files.length) return [];
-    setKbUploading(true);
-    const created: KbAttachmentView[] = [];
-    try {
-      for (const file of Array.from(files)) {
-        const form = new FormData();
-        form.append("file", file);
-        const item = await adminApi<KbAttachmentView>(
-          `/kb/${article.article_id}/attachments`,
-          auth,
-          { method: "POST", body: form },
-        );
-        created.push(item);
-        const apply = (candidate: KbArticle) =>
-          candidate.article_id === article.article_id
-            ? { ...candidate, attachments: [...(candidate.attachments ?? []), item] }
-            : candidate;
-        setKbArticles((items) => items.map(apply));
-        setKbEditing((current) => (current ? apply(current) : current));
-      }
-      setToast(`Прикреплено файлов: ${created.length}`);
-      return created;
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Файл не прикреплён");
-      return [];
-    } finally {
-      setKbUploading(false);
-    }
-  };
-  // Owner (2026-11-26): drop files on the TEXTAREA = attach AND insert
-  // image markers into the text; drop on the attachments box = attach.
-  const kbTarget = kbEditing ?? kbSelected;
-  const handleKbDrop = (event: React.DragEvent, insertIntoText: boolean) => {
-    if (!kbTarget) return;
-    event.preventDefault();
-    setKbDragOver(false);
-    const files = event.dataTransfer.files;
-    void (async () => {
-      const items = await uploadKbFiles(kbTarget, files);
-      if (insertIntoText) {
-        items
-          .filter((item) => item.mime_type.startsWith("image/"))
-          .forEach((item) => insertKbMarker(item.attachment_id));
-      }
-    })();
-  };
-  const handleKbPaste = (event: React.ClipboardEvent) => {
-    if (!kbTarget) return;
-    const files = Array.from(event.clipboardData.files);
-    if (!files.length) return;
-    event.preventDefault();
-    const transfer = new DataTransfer();
-    files.forEach((file) => transfer.items.add(file));
-    void (async () => {
-      const items = await uploadKbFiles(kbTarget, transfer.files);
-      // A pasted screenshot means "show it in the text".
-      items
-        .filter((item) => item.mime_type.startsWith("image/"))
-        .forEach((item) => insertKbMarker(item.attachment_id));
-    })();
-  };
-  const removeKbAttachment = async (item: KbAttachmentView) => {
-    if (!kbEditing) return;
-    try {
-      await adminApi(`/kb/attachments/${item.attachment_id}`, auth, {
-        method: "DELETE",
-      });
-      const apply = (article: KbArticle) =>
-        article.article_id === kbEditing.article_id
-          ? {
-              ...article,
-              attachments: (article.attachments ?? []).filter(
-                (candidate) => candidate.attachment_id !== item.attachment_id,
-              ),
-            }
-          : article;
-      setKbArticles((items) => items.map(apply));
-      setKbEditing((current) => (current ? apply(current) : current));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Файл не удалён");
-    }
-  };
   const transferToPerson = async (targetOperatorId: string) => {
     if (!current) return;
     try {
-      await api(`/tickets/${current.ticket_id}/assign`, auth, {
+      const result = await api<{ deferred?: boolean }>(`/tickets/${current.ticket_id}/assign`, auth, {
         method: "POST",
         body: JSON.stringify({ assignee_id: targetOperatorId }),
       });
-      setToast("Тикет передан сотруднику");
+      setToast(result.deferred ? "Назначение отложено: ожидает места у сотрудника" : "Тикет передан сотруднику");
       setTransferOpen(false);
       setTransferConfirm(null);
       // The chat leaves this workspace: close the dialog, details and queue
@@ -1740,52 +1608,6 @@ export default function App() {
       await sync();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Не удалось передать тикет");
-    }
-  };
-  const openHistoryDetail = async (ticketId: string) => {
-    try {
-      const card = await api<Ticket>(`/tickets/${ticketId}`, auth);
-      setHistoryDetail(card);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Не удалось открыть обращение");
-    }
-  };
-  const openHistoryPageTicket = async (ticketId: string) => {
-    try {
-      const card = await api<Ticket>(`/tickets/${ticketId}`, auth);
-      setHistoryPageTicket(card);
-      // Owner (2026-11-19): the details-style aside shows the moves too.
-      const moves = await api<{ events: AssignmentEvent[] }>(
-        `/tickets/${ticketId}/assignment-history`,
-        auth,
-      );
-      setHistoryMoves(moves.events ?? []);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Не удалось открыть обращение");
-    }
-  };
-  const openTeamMember = async (member: TeamMember) => {
-    setTeamMember(member);
-    setTeamTicket(null);
-    setTeamTickets([]);
-    try {
-      const q = new URLSearchParams({
-        assignee: member.operator_id,
-        limit: "50",
-      });
-      const data = await api<{ tickets: Ticket[] }>(`/tickets?${q}`, auth);
-      setTeamTickets(data.tickets);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Не удалось загрузить чаты");
-    }
-  };
-  const openTeamTicket = async (ticketId: string) => {
-    setTeamTicket(null);
-    try {
-      const card = await api<Ticket>(`/tickets/${ticketId}`, auth);
-      setTeamTicket(card);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Не удалось открыть обращение");
     }
   };
   const changePresence = async (status: Presence) => {
@@ -1878,21 +1700,75 @@ export default function App() {
     );
     return colleague?.display_name || colleague?.email || shortId(operatorId);
   };
+  const historyVisible = historyPage || userHistoryKey !== null;
+  const queueView = queueUnseenView;
+  const queueUnseenCount = queueView ? 0 : queueUnseen.size;
+  const queueRailLabel = queueUnseenCount
+    ? `Очередь обращений: новые сообщения в ${queueUnseenCount} обращениях`
+    : "Очередь обращений";
+  const backToWork = () => {
+    setTeamOpen(false);
+    setHistoryPage(false);
+    setUserHistoryKey(null);
+  };
+  const toggleUserHistory = () => {
+    if (userHistoryKey) {
+      backToWork();
+      return;
+    }
+    if (!current) return;
+    setUserHistoryScopes(scopes => scopes.some(scope => scope.ticketId === current.ticket_id && scope.userId === current.user_id)
+      ? scopes
+      : [...scopes.slice(-4), { userId: current.user_id, ticketId: current.ticket_id }]);
+    setUserHistoryKey(current.ticket_id);
+    setTeamOpen(false);
+    setHistoryPage(false);
+    setKbLibraryOpen(false);
+    setAdminOpen(false);
+  };
+  const showHistoryWorkspace = () => {
+    setTeamOpen(false);
+    setHistoryVisited(true);
+    setHistoryPage(value => !value);
+    setUserHistoryKey(null);
+    setAdminOpen(false);
+    setKbLibraryOpen(false);
+    setProfileMenuOpen(false);
+  };
+  const showTeamsWorkspace = () => {
+    setTeamVisited(true);
+    setTeamOpen(true);
+    setHistoryPage(false);
+    setUserHistoryKey(null);
+    setKbLibraryOpen(false);
+    setAdminOpen(false);
+    setProfileMenuOpen(false);
+  };
+  const showKbWorkspace = () => {
+    setTeamOpen(false);
+    setUserHistoryKey(null);
+    setKbLibraryOpen(true);
+    setHistoryPage(false);
+    setAdminOpen(false);
+    setProfileMenuOpen(false);
+    setKbVisited(true);
+  };
   return (
     <div
-      className={`app-shell ${current ? (details ? "" : "details-collapsed") : "no-ticket"}`}
+      className={`app-shell ${current ? (details ? "" : "details-collapsed") : "no-ticket"}${kbLibraryOpen ? " kb-open" : ""}${historyVisible ? " history-open" : ""}${teamOpen ? " teams-open" : ""}`}
       data-theme={theme}
     >
+      <OperatorIdle token={auth.token} operatorId={operatorId} presence={meEntry?.presence_status ?? ""} onExpired={expireIdleSession} onWarning={closeForIdleWarning} />
       <aside className="rail">
         <div className="brand-mark small">
           s<span>•</span>
         </div>
         <button
-          className={`rail-button ${!historyPage && !adminOpen && !kbLibraryOpen ? "active" : ""}`}
-          title="Очередь обращений"
-          aria-label="Очередь обращений"
+          className={`rail-button queue-rail-button ${queueView ? "active" : ""}`}
+          title={queueRailLabel}
+          aria-label={queueRailLabel}
           onClick={() => {
-            setHistoryPage(false);
+            backToWork();
             setAdminOpen(false);
             setKbLibraryOpen(false);
           }}
@@ -1901,17 +1777,14 @@ export default function App() {
             <path d="M3 13h4l2 3h6l2-3h4" />
             <path d="M5 5h14l2 8v6H3v-6l2-8Z" />
           </svg>
+          {queueUnseenCount > 0 && <span className="queue-rail-badge" aria-hidden="true">{queueUnseenCount > 99 ? "99+" : queueUnseenCount}</span>}
         </button>
         <button
           className={`rail-button ${historyPage ? "active" : ""}`}
           title="История обращений"
           aria-label="История обращений"
-          onClick={() => {
-            setHistoryPage(true);
-            setAdminOpen(false);
-            setKbLibraryOpen(false);
-            setProfileMenuOpen(false);
-          }}
+          aria-pressed={historyPage}
+          onClick={showHistoryWorkspace}
         >
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <circle cx="12" cy="12" r="9" />
@@ -1922,23 +1795,20 @@ export default function App() {
           className={`rail-button ${kbLibraryOpen ? "active" : ""}`}
           title="База знаний"
           aria-label="База знаний"
-          onClick={() => {
-            setKbLibraryOpen(true);
-            setHistoryPage(false);
-            setAdminOpen(false);
-            setProfileMenuOpen(false);
-            openKbLibrary();
-          }}
+          onClick={showKbWorkspace}
         >
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="M4 19V6a2 2 0 0 1 2-2h13v15H6a2 2 0 0 0-2 2Zm0 0a2 2 0 0 0 2 2h13" />
             <path d="M9 8h6M9 11h6" />
           </svg>
         </button>
+        <button type="button" className={`rail-button ${teamOpen ? "active" : ""}`} aria-label="Команда" title="Команда" aria-pressed={teamOpen} onClick={showTeamsWorkspace}>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8.5" cy="8" r="3" /><circle cx="16.5" cy="9.5" r="2.4" /><path d="M3 19c.5-3 2.7-4.8 5.5-4.8S13.5 16 14 19M15.5 14.6c2.4.2 4.3 1.7 5 4.4" /></svg>
+        </button>
         {operatorRole === "ADMIN" && (
           <button className={`rail-button ${adminOpen ? "active" : ""}`} title="Панель управления" aria-label="Открыть панель управления"           onClick={() => {
             setAdminOpen(true);
-            setHistoryPage(false);
+            backToWork();
             setKbLibraryOpen(false);
             setProfileMenuOpen(false);
           }}>
@@ -1948,7 +1818,13 @@ export default function App() {
             </svg>
           </button>
         )}
+        {userHistoryKey && (
+          <button type="button" className="rail-button active" aria-label="Прошлые обращения пользователя" title="Назад к рабочему месту" aria-pressed="true" onClick={toggleUserHistory}>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6" /></svg>
+          </button>
+        )}
         <div className="rail-spacer" />
+        <NotificationBell count={notifications.state.count} open={notifications.state.open} unavailable={notifications.state.countError} onClick={() => notifications.store.setOpen(true)} />
         <button
           className="rail-button theme-toggle"
           title={theme === "dark" ? "Включить светлую тему" : "Включить тёмную тему"}
@@ -1959,6 +1835,8 @@ export default function App() {
         </button>
       </aside>
       <aside
+        {...{ inert: historyVisible || teamOpen ? "" : undefined }}
+        aria-hidden={historyVisible || teamOpen || undefined}
         className={`queue-panel ${mobile === "queue" ? "mobile-visible" : "mobile-hidden"}`}
       >
         <header className="queue-header">
@@ -1967,6 +1845,22 @@ export default function App() {
             <h1>Обращения</h1>
           </div>
           <div className="header-actions">
+            <NotificationBell mobile count={notifications.state.count} open={notifications.state.open} unavailable={notifications.state.countError} onClick={() => notifications.store.setOpen(true)} />
+            <button type="button" className="icon-button mobile-history-entry" title="История обращений" aria-label="Открыть историю обращений" aria-pressed={historyPage} onClick={showHistoryWorkspace}>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3.5 2" /></svg>
+            </button>
+            <button
+              type="button"
+              className="icon-button mobile-kb-entry"
+              title="База знаний"
+              aria-label="База знаний"
+              onClick={showKbWorkspace}
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4 19V6a2 2 0 0 1 2-2h13v15H6a2 2 0 0 0-2 2Zm0 0a2 2 0 0 0 2 2h13" />
+                <path d="M9 8h6M9 11h6" />
+              </svg>
+            </button>
             <button
               className="icon-button"
               title="Обновить"
@@ -1975,10 +1869,11 @@ export default function App() {
               ↻
             </button>
             <button
-              className="icon-button"
+              type="button"
+              className="icon-button mobile-team-entry"
               title="Команда: статусы и нагрузка"
               aria-label="Команда: статусы и нагрузка"
-              onClick={() => setTeamOpen(true)}
+              onClick={showTeamsWorkspace}
             >
               <svg viewBox="0 0 24 24" aria-hidden="true">
                 <circle cx="8.5" cy="8" r="3" />
@@ -2000,7 +1895,7 @@ export default function App() {
             }}
           >
             Мои обращения
-            <span className="tab-count">{columns.mineAll.length}</span>
+            <span className="tab-count">{queue.counts.mine}</span>
           </button>
           <button
             role="tab"
@@ -2012,7 +1907,7 @@ export default function App() {
             }}
           >
             Очередь
-            <span className="tab-count">{columns.queueAll.length}</span>
+            <span className="tab-count">{queue.counts.queue}</span>
           </button>
         </div>
         <div className="queue-tab-content">
@@ -2020,33 +1915,33 @@ export default function App() {
             const groups =
               queueTab === "mine"
                 ? [
-                    { key: "all", label: "Все обращения", items: [...columns.mineAll, ...columns.mineInvited] },
-                    { key: "working", label: "В работе", items: columns.mineWorking },
+                    { key: "all", label: "Все обращения", count: queue.counts.mine_all },
+                    { key: "working", label: "В работе", count: queue.counts.working },
                     {
                       key: "waiting",
                       label: "Ожидает пользователя",
-                      items: columns.mineWaiting,
+                      count: queue.counts.waiting,
                     },
                     // Owner (2026-11-25): chats where I was invited as a
                     // specialist — separate from the ones I own.
                     {
                       key: "invited",
                       label: "Приглашённые",
-                      items: columns.mineInvited,
+                      count: queue.counts.invited,
                     },
                   ]
                 : [
-                    { key: "all", label: "Все обращения", items: columns.queueAll },
+                    { key: "all", label: "Все обращения", count: queue.counts.queue },
                     {
                       key: "unassigned",
                       label: "Без назначения",
-                      items: columns.queueUnassigned,
+                      count: queue.counts.unassigned,
                     },
-                    { key: "ai", label: "Обработка ИИ", items: columns.queueAI },
+                    { key: "ai", label: "Обработка ИИ", count: queue.counts.ai },
                   ];
             const selected =
               groups.find((group) => group.key === queueGroup) ?? groups[0];
-            const visible = selected.items.slice(0, visibleCount);
+            const visible = queue.tickets;
             return (
               <>
                 <div className="queue-groups" role="radiogroup" aria-label="Группа обращений">
@@ -2057,19 +1952,21 @@ export default function App() {
                       onClick={() => setQueueGroup(group.key)}
                     >
                       {group.label}
-                      <span className="chip-count">{group.items.length}</span>
+                      <span className="chip-count">{group.count}</span>
                     </button>
                   ))}
                 </div>
                 <div
                   className="ticket-list"
+                  ref={queueScroll}
                   onScroll={(e) => {
+                    captureQueueScroll();
                     const el = e.currentTarget;
                     if (
-                      visible.length < selected.items.length &&
+                      queue.next !== null && !queue.loading && !queue.error &&
                       el.scrollTop + el.clientHeight >= el.scrollHeight - 240
                     )
-                      setVisibleCount((count) => count + 100);
+                      void queue.loadMore();
                   }}
                 >
                   {visible.map((ticket) => (
@@ -2078,18 +1975,28 @@ export default function App() {
                       ticket={ticket}
                       selected={selectedId === ticket.ticket_id}
                       onSelect={(ticketId) => {
+                        if (selectedRef.current !== ticketId) {
+                          selectionVersion.current++;
+                          replaceChatRequest();
+                          adUserRef.current = null;
+                          setNotes([]);
+                          setAssignmentHistory([]);
+                          setTicketTags([]);
+                        }
+                        selectedRef.current = ticketId;
                         setSelectedId(ticketId);
                         setMobile("conversation");
                       }}
                     />
                   ))}
-                  {visible.length < selected.items.length && (
-                    <div className="queue-more">
-                      Показано {visible.length} из {selected.items.length} —
-                      прокрутите вниз
-                    </div>
+                  {queue.error && <div role="alert">{queue.error}<button onClick={() => void queue.refresh()}>Повторить</button></div>}
+                  {queue.loading && <div role="status" className="queue-more">Загрузка…</div>}
+                  {queue.next !== null && (
+                    <button className="queue-more" disabled={queue.loading} onClick={() => void queue.loadMore()}>
+                      Показано {visible.length} из {selected.count} — загрузить ещё
+                    </button>
                   )}
-                  {!selected.items.length && (
+                  {!visible.length && !queue.loading && !queue.error && (
                     <div className="empty-queue">
                       <span className="empty-shush">🤫</span>
                       <strong>Здесь пока тихо</strong>
@@ -2115,19 +2022,17 @@ export default function App() {
               )}
             </span>
             <span className="profile-copy">
-              {/* Owner (2026-11-26): the rating sits next to the name and
-                  must not shift the status / activity line below it. */}
-              <strong>
+              <span className="profile-name" title={profile?.display_name || "Оператор"}>
                 {profile?.display_name || "Оператор"}
-                <RatingBadge value={profile?.avg_rating} />
-              </strong>
-              <span>
+              </span>
+              <span className="profile-status">
                 <i className={`presence-dot ${presence.toLowerCase()}`} />{" "}
                 {presenceLabels[presence]}
                 {presenceSince
                   ? ` · ${fmtDuration(nowTs - new Date(presenceSince).getTime())}`
                   : ""}
               </span>
+              <RatingBadge value={profile?.avg_rating} variant="profile" />
             </span>
           </button>
           {profileMenuOpen && profile && (
@@ -2165,27 +2070,10 @@ export default function App() {
         </footer>
       </aside>
       <main
-        className={`conversation-panel ${mobile === "conversation" ? "mobile-visible" : "mobile-hidden"} ${currentUnassigned ? "chat-locked" : ""} ${dragOverConversation ? "drag-over" : ""}`}
-        onDragOver={(e) => {
-          // Owner (2026-11-19): files can be dropped anywhere on the dialog
-          // window — not only on the composer.
-          if (!current || currentUnassigned) return;
-          e.preventDefault();
-          setDragOverConversation(true);
-        }}
-        onDragLeave={(e) => {
-          if (e.currentTarget === e.target) setDragOverConversation(false);
-        }}
-        onDrop={(e) => {
-          if (!current || currentUnassigned) return;
-          e.preventDefault();
-          setDragOverConversation(false);
-          const dropped = Array.from(e.dataTransfer.files ?? []);
-          if (dropped.length) {
-            setDroppedFiles((prev) => [...prev, ...dropped]);
-            setMobile("conversation");
-          }
-        }}
+        ref={conversationDropZone}
+        {...{ inert: historyVisible || teamOpen ? "" : undefined }}
+        aria-hidden={historyVisible || teamOpen || undefined}
+        className={`conversation-panel ${mobile === "conversation" ? "mobile-visible" : "mobile-hidden"} ${currentUnassigned ? "chat-locked" : ""}`}
       >
         {current ? (
           <>
@@ -2197,8 +2085,20 @@ export default function App() {
                 ←
               </button>
               <div className="conversation-title">
-                <span className="ticket-number">
-                  #{shortId(current.ticket_id)}
+                <span
+                  className="ticket-number ticket-number-copy"
+                  role="button"
+                  tabIndex={0}
+                  title="Скопировать ID чата"
+                  onClick={() => void copyAdValue(current.ticket_id, "ID чата")}
+                  onKeyDown={event => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      void copyAdValue(current.ticket_id, "ID чата");
+                    }
+                  }}
+                >
+                  #<TicketId id={current.ticket_id} />
                 </span>
                 <h2>Обращение пользователя</h2>
                 <span
@@ -2273,10 +2173,8 @@ export default function App() {
                   className="icon-button"
                   title="Прошлые обращения пользователя"
                   aria-label="Прошлые обращения пользователя"
-                  onClick={() => {
-                    setHistoryDetail(null);
-                    setHistoryOpen(true);
-                  }}
+                  aria-pressed={userHistoryKey === current.ticket_id}
+                  onClick={toggleUserHistory}
                 >
                   <svg viewBox="0 0 24 24" aria-hidden="true">
                     <path d="M4 19V6a2 2 0 0 1 2-2h13v15H6a2 2 0 0 0-2 2Zm0 0a2 2 0 0 0 2 2h13" />
@@ -2338,8 +2236,12 @@ export default function App() {
               ref={history}
               onScroll={(e) => {
                 const el = e.currentTarget;
+                const restored = restoredScrollTop.current;
+                restoredScrollTop.current = null;
+                if (restored !== null && Math.abs(el.scrollTop - restored) < 1) return;
                 stickToBottom.current =
                   el.scrollTop + el.clientHeight >= el.scrollHeight - 120;
+                captureScrollAnchor();
               }}
             >
               <div className="conversation-start">
@@ -2372,12 +2274,10 @@ export default function App() {
                 </h3>
                 <p>
                   Обращение создано{" "}
-                  {new Intl.DateTimeFormat("ru-RU", {
-                    dateStyle: "long",
-                  }).format(new Date(current.created_at))}
+                  {formatMoscow(current.created_at)}
                 </p>
                 <span className="conversation-id">
-                  Обращение · #{shortId(current.ticket_id)}
+                  Обращение · #<TicketId id={current.ticket_id} />
                 </span>
               </div>
               <div className="day-divider">
@@ -2387,7 +2287,10 @@ export default function App() {
                 <div className="loading-state">Загружаем переписку…</div>
               ) : (
                 <Timeline
+                  active={!historyVisible}
+                  key={current.ticket_id}
                   entries={timeline}
+                  onResize={preserveTimelineScroll}
                   userLabel={
                     adInfoReadyFor === current.user_id &&
                     adInfo?.available &&
@@ -2398,86 +2301,27 @@ export default function App() {
                         : "Пользователь"
                   }
                   operatorName={profile?.display_name || "Оператор"}
+                  operatorId={operatorId}
                   userAvatarUrl={
                     adPhotos[current.user_id] ||
                     tagAvatars[current.user_id] ||
                     null
                   }
-                  fetchAttachment={async (attachment) => {
-                    // Owner (2026-11-19): image previews and downloads both
-                    // go through the authorized fetch.
-                    const response = await fetch(
-                      `/api/v1/operator/attachments/${attachment.id}/file`,
-                      { headers: { Authorization: `Bearer ${auth.token}` } },
-                    );
-                    if (!response.ok) throw Error("Файл недоступен");
-                    return response.blob();
-                  }}
-                  onDownloadAttachment={(attachment) => {
-                    if (!current) return;
-                    // Owner (2026-11-19): the download needs the auth
-                    // header, so the parent fetches and saves the file.
-                    void fetch(
-                      `/api/v1/operator/attachments/${attachment.id}/file`,
-                      { headers: { Authorization: `Bearer ${auth.token}` } },
-                    )
-                      .then(async (response) => {
-                        if (!response.ok) throw Error("Файл недоступен");
-                        const blob = await response.blob();
-                        const url = URL.createObjectURL(blob);
-                        const link = document.createElement("a");
-                        link.href = url;
-                        link.download = attachment.file_name;
-                        link.click();
-                        URL.revokeObjectURL(url);
-                      })
-                      .catch((cause: unknown) =>
-                        setError(
-                          cause instanceof Error
-                            ? cause.message
-                            : "Не удалось скачать файл",
-                        ),
-                      );
-                  }}
+                  fetchAttachment={fetchAttachment}
+                  onDownloadAttachment={downloadAttachment}
                 />
               )}
             </div>
-            <Composer
-              key={current.ticket_id}
-              disabled={currentUnassigned}
-              onSend={send}
-              droppedFiles={droppedFiles}
-              onDroppedFilesConsumed={() => setDroppedFiles([])}
-              kbArticles={kbHints}
-              onKbArticleInsert={(article) => {
-                // Owner (2026-11-26): the inserted article's files go out
-                // with the reply — downloaded and queued as chips.
-                void (async () => {
-                  const outgoing: File[] = [];
-                  for (const item of article.attachments ?? []) {
-                    try {
-                      const response = await fetch(
-                        `/api/v1/admin/kb/attachments/${item.attachment_id}/file`,
-                        { headers: { Authorization: `Bearer ${auth.token}` } },
-                      );
-                      if (!response.ok) continue;
-                      const blob = await response.blob();
-                      outgoing.push(
-                        new File([blob], item.file_name, { type: item.mime_type }),
-                      );
-                    } catch {
-                      /* skip a file that would not download */
-                    }
-                  }
-                  if (outgoing.length) {
-                    setDroppedFiles((prev) => [...prev, ...outgoing]);
-                    setToast(
-                      `Статья вставлена — файлов приложено: ${outgoing.length}`,
-                    );
-                  }
-                })();
-              }}
-            />
+            {current.ticket_id === selectedId && (
+              <Composer
+                key={current.ticket_id}
+                disabled={currentUnassigned}
+                onSend={send}
+                dropZoneRef={conversationDropZone}
+                kbArticles={kbHints}
+                onKbArticleInsert={prepareKbArticle}
+              />
+            )}
           </>
         ) : (
           <div className="welcome-state">
@@ -2487,9 +2331,9 @@ export default function App() {
               <b>↗</b>
             </div>
             <p className="eyebrow">РАБОЧЕЕ МЕСТО</p>
-            <h2>{tickets.length ? "Выберите обращение" : "Очередь готова"}</h2>
+            {(queue.counts.mine_all + queue.counts.queue) > 0 && <h2>Выберите обращение</h2>}
             <p>
-              {tickets.length
+              {(queue.counts.mine_all + queue.counts.queue)
                 ? "Переписка и детали появятся здесь"
                 : "Новые обращения появятся здесь, когда пользователь напишет в поддержку"}
             </p>
@@ -2518,6 +2362,8 @@ export default function App() {
       </main>
       {current && (
         <aside
+          {...{ inert: historyVisible || teamOpen ? "" : undefined }}
+          aria-hidden={historyVisible || teamOpen || undefined}
           className={`details-panel ${details ? "" : "collapsed"} ${mobile === "details" ? "mobile-visible" : "mobile-hidden"}`}
         >
           <header className="details-header">
@@ -2575,52 +2421,17 @@ export default function App() {
                   <h3>{adInfo.full_name || adInfo.login}</h3>
                   {adInfo.demo && <div className="ad-demo-note">Демо-данные: AD не подключён</div>}
                   <div className="ad-rows">
-                    {adInfo.title && (
-                      <div>
-                        <span>Должность</span>
-                        {adInfo.title}
-                      </div>
-                    )}
-                    {adInfo.department && (
-                      <div>
-                        <span>Отдел</span>
-                        {adInfo.department}
-                      </div>
-                    )}
-                    {adInfo.company && (
-                      <div>
-                        <span>Компания</span>
-                        {adInfo.company}
-                      </div>
-                    )}
-                    {adInfo.phone && (
-                      <div>
-                        <span>Тел.</span>
-                        {adInfo.phone}
-                      </div>
-                    )}
-                    {adInfo.mobile && (
-                      <div>
-                        <span>Моб.</span>
-                        {adInfo.mobile}
-                      </div>
-                    )}
-                    {adInfo.email && (
-                      <div>
-                        <span>Почта</span>
-                        {adInfo.email}
-                      </div>
-                    )}
-                    {adInfo.manager && (
-                      <div>
-                        <span>Руководитель</span>
-                        {adInfo.manager}
-                      </div>
-                    )}
+                    {adRow("Должность", adInfo.title)}
+                    {adRow("Отдел", adInfo.department)}
+                    {adRow("Компания", adInfo.company)}
+                    {adRow("Тел.", adInfo.phone)}
+                    {adRow("Моб.", adInfo.mobile)}
+                    {adRow("Почта", adInfo.email)}
+                    {adRow("Руководитель", adInfo.manager)}
                     {adInfo.password_changed_at && (
                       <div>
                         <span>Пароль изменён</span>
-                        {new Date(adInfo.password_changed_at).toLocaleDateString("ru-RU")}
+                        {formatMoscow(adInfo.password_changed_at)}
                       </div>
                     )}
                     {adInfo.password_expires_at &&
@@ -2642,14 +2453,18 @@ export default function App() {
                         className={
                           adInfo.disabled || adInfo.locked
                             ? "ad-status-bad"
-                            : "ad-status-ok"
+                            : adInfo.disabled === false && adInfo.locked === false
+                              ? "ad-status-ok"
+                              : undefined
                         }
                       >
                         {adInfo.disabled
                           ? "Отключена"
                           : adInfo.locked
                             ? "Заблокирована"
-                            : "Активна"}
+                            : adInfo.disabled === false && adInfo.locked === false
+                              ? "Активна"
+                              : "Неизвестно"}
                       </b>
                     </div>
                   </div>
@@ -2659,24 +2474,6 @@ export default function App() {
                       AD
                     </div>
                   )}
-                  <div className="ad-actions">
-                    <button
-                      className="ad-full-button"
-                      onClick={() => {
-                        // Owner (2026-11-17): the full card shows access data
-                        // (groups, account status, password dates) — it must be
-                        // FRESH from AD, never from the cached copy. The panel
-                        // card keeps the cached organizational info only.
-                        const login =
-                          adInfo?.login || (adInfo?.email || "").split("@")[0] || "";
-                        setAdOpen(true);
-                        if (login) void openAdDetail(login);
-                        else setAdDetail(null);
-                      }}
-                    >
-                      Полная информация
-                    </button>
-                  </div>
                 </>
               ) : (
                 <>
@@ -2686,6 +2483,16 @@ export default function App() {
                   <p>Корпоративный пользователь</p>
                 </>
               )}
+              {!detailsStale && current.ticket_id === selectedId && <UserInteractionRatings
+                userId={current.user_id} token={auth.token} compact
+                active={details && !historyVisible && !teamOpen && !kbLibraryOpen && !adminOpen}
+                refreshKey={interactionRefreshKey(current.user_id)}
+              />}
+              <div className="ad-actions">
+                <button type="button" className="ad-full-button" disabled={detailsStale} onClick={() => openUserDetails()}>
+                  Полная информация
+                </button>
+              </div>
             </section>
             {detailsStale ? (
               <div className="ad-loading">
@@ -2707,12 +2514,7 @@ export default function App() {
                 <div>
                   <strong>
                     Открыто{" "}
-                    {new Intl.DateTimeFormat("ru-RU", {
-                      day: "numeric",
-                      month: "short",
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    }).format(new Date(current.created_at))}
+                    {formatMoscow(current.created_at)}
                   </strong>
                   <span>
                     В работе{" "}
@@ -2767,9 +2569,7 @@ export default function App() {
             <section className="detail-section action-section">
               <button
                 onClick={() => {
-                  setResolveCategoryId("");
-                  setResolveThemeId("");
-                  setResolveOpen(true);
+                  setResolveOpen({ ticketId: current.ticket_id, userId: current.user_id, token: auth.token });
                 }}
                 disabled={
                   !current.assignee_id ||
@@ -2795,6 +2595,7 @@ export default function App() {
           auth={auth}
           selfId={operatorId}
           role={operatorRole}
+          ratingInvalidation={ratingInvalidation}
           onRoleChange={(role) => {
             setOperatorRole(role);
             if (role === "OPERATOR") setAdminOpen(false);
@@ -2838,9 +2639,9 @@ export default function App() {
                     <span className="colleague-name">
                       <span className="colleague-name-line">
                         {colleague.display_name || colleague.email}
-                        <RatingBadge value={colleague.avg_rating} />
                       </span>
                       <span className="muted">{colleague.email}</span>
+                      <RatingBadge value={colleague.avg_rating} variant="compact" />
                     </span>
                   </button>
                 ))
@@ -2868,7 +2669,7 @@ export default function App() {
           >
             <div className="modal-title">Передать обращение?</div>
             <p className="admin-muted" style={{ margin: 0 }}>
-              Обращение #{shortId(current.ticket_id)} уйдёт сотруднику{" "}
+              Обращение #<TicketId id={current.ticket_id} /> уйдёт сотруднику{" "}
               <strong>{transferConfirm.display_name || transferConfirm.email}</strong>.
               Чат закроется в вашем рабочем месте, и пользователь получит
               уведомление о назначении.
@@ -2891,380 +2692,15 @@ export default function App() {
           </div>
         </div>
       )}
-      {kbLibraryOpen && (
-        // Owner (2026-11-26): the KB is a full page (like the queue and
-        // the admin panel), not a modal on top of the workspace.
-        <div className="kb-page" role="region" aria-label="База знаний">
-          <aside className="kb-sidebar">
-            <input
-              className="kb-search"
-              placeholder="Поиск по статьям"
-              value={kbQuery}
-              onChange={(event) => setKbQuery(event.target.value)}
-            />
-            <button
-              className="kb-new"
-              onClick={() => {
-                setKbCreating(true);
-                setKbSelectedId(null);
-                setKbEditing(null);
-                setKbNewTitle("");
-                setKbNewBody("");
-              }}
-            >
-              + Новая статья
-            </button>
-            <nav className="kb-list" aria-label="Статьи">
-              {kbArticles
-                .filter((article) => {
-                  const needle = kbQuery.trim().toLowerCase();
-                  if (!needle) return true;
-                  return (
-                    article.title.toLowerCase().includes(needle) ||
-                    article.body.toLowerCase().includes(needle)
-                  );
-                })
-                .map((article) => (
-                  <button
-                    key={article.article_id}
-                    className={`kb-list-item ${kbSelectedId === article.article_id ? "active" : ""}`}
-                    onClick={() => {
-                      setKbSelectedId(article.article_id);
-                      setKbCreating(false);
-                      setKbEditing(null);
-                    }}
-                  >
-                    <strong>{article.title}</strong>
-                    <span>
-                      {article.body.length > 64
-                        ? `${article.body.slice(0, 64)}…`
-                        : article.body}
-                    </span>
-                  </button>
-                ))}
-              {!kbArticles.length && (
-                <p className="kb-empty">Статей пока нет</p>
-              )}
-            </nav>
-          </aside>
-          <section className="kb-content">
-            {kbMode === "archive" ? (
-              <div className="kb-archive-page">
-                <input
-                  className="kb-search"
-                  placeholder="Поиск по удалённым статьям"
-                  value={kbArchiveQuery}
-                  onChange={(event) => setKbArchiveQuery(event.target.value)}
-                />
-                <div className="kb-archive-list">
-                  {[...kbArchive]
-                    .filter((article) => {
-                      const needle = kbArchiveQuery.trim().toLowerCase();
-                      if (!needle) return true;
-                      return (
-                        article.title.toLowerCase().includes(needle) ||
-                        article.body.toLowerCase().includes(needle)
-                      );
-                    })
-                    .sort((a, b) =>
-                      (b.deleted_at ?? "").localeCompare(a.deleted_at ?? ""),
-                    )
-                    .map((article) => (
-                      <div key={article.article_id} className="kb-archive-row">
-                        <div className="kb-library-text">
-                          <strong>{article.title}</strong>
-                          <span>{article.body.length > 90 ? `${article.body.slice(0, 90)}…` : article.body}</span>
-                          <span className="kb-attribution">
-                            Удалил: {article.deleted_by || "—"} ·{" "}
-                            {article.deleted_at ? kbStamp(article.deleted_at) : "—"}
-                          </span>
-                        </div>
-                        <div className="kb-actions">
-                          <button onClick={() => void restoreKbArticle(article)}>
-                            Восстановить
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  {!kbArchive.length && (
-                    <p className="kb-empty">Корзина пуста</p>
-                  )}
-                </div>
-              </div>
-            ) : kbCreating ? (
-              <form
-                className="kb-editor"
-                onSubmit={(event) => void saveKbArticle(event)}
-              >
-                <input
-                  className="kb-editor-title"
-                  required
-                  maxLength={200}
-                  placeholder="Заголовок статьи"
-                  value={kbNewTitle}
-                  onChange={(event) => setKbNewTitle(event.target.value)}
-                />
-                <textarea
-                  className="kb-editor-body"
-                  required
-                  maxLength={10000}
-                  placeholder="Текст ответа"
-                  rows={14}
-                  value={kbNewBody}
-                  onChange={(event) => setKbNewBody(event.target.value)}
-                />
-                <div className="kb-editor-actions">
-                  <button type="submit">Сохранить</button>
-                  <button type="button" onClick={() => setKbCreating(false)}>
-                    Отмена
-                  </button>
-                </div>
-              </form>
-            ) : kbSelected ? (
-              kbEditing?.article_id === kbSelected.article_id ? (
-                <form
-                  className="kb-editor"
-                  onSubmit={(event) => void updateKbArticle(event)}
-                >
-                  <input
-                    className="kb-editor-title"
-                    required
-                    maxLength={200}
-                    value={kbEditing.title}
-                    onChange={(event) =>
-                      setKbEditing({ ...kbEditing, title: event.target.value })
-                    }
-                  />
-                  <textarea
-                    ref={kbBodyRef}
-                    className={`kb-editor-body ${kbDragOver ? "kb-drag-over" : ""}`}
-                    required
-                    maxLength={10000}
-                    rows={14}
-                    value={kbEditing.body}
-                    onDragOver={(event) => {
-                      event.preventDefault();
-                      setKbDragOver(true);
-                    }}
-                    onDragLeave={() => setKbDragOver(false)}
-                    onDrop={(event) => handleKbDrop(event, true)}
-                    onPaste={handleKbPaste}
-                    onChange={(event) =>
-                      setKbEditing({ ...kbEditing, body: event.target.value })
-                    }
-                  />
-                  {/* Owner (2026-11-26): a live preview under the editor —
-                      the screenshot appears RIGHT IN THE TEXT the moment
-                      the marker lands there (drop / paste / В текст). */}
-                  <div className="kb-preview">
-                    <div className="kb-attachments-label">Предпросмотр</div>
-                    <div className="kb-view-body">
-                      <KbBody
-                        body={kbEditing.body}
-                        attachments={kbEditing.attachments ?? []}
-                        token={auth.token}
-                        onDownload={(item) => void downloadKbAttachment(item)}
-                      />
-                    </div>
-                  </div>
-                  {/* Owner (2026-11-26): a dedicated attachments box — its
-                      own drop zone (attach only), chips with В текст /
-                      Удалить, and the attach button. */}
-                  <div
-                    className={`kb-editor-attachments ${kbDragOver ? "kb-drag-over" : ""}`}
-                    onDragOver={(event) => {
-                      event.preventDefault();
-                      setKbDragOver(true);
-                    }}
-                    onDragLeave={() => setKbDragOver(false)}
-                    onDrop={(event) => {
-                      if (!kbEditing) return;
-                      event.preventDefault();
-                      setKbDragOver(false);
-                      void uploadKbFiles(kbEditing, event.dataTransfer.files);
-                    }}
-                  >
-                    <div className="kb-attachments-label">Вложения</div>
-                    {(kbEditing.attachments?.length ?? 0) > 0 && (
-                      <div className="kb-editor-files">
-                        {kbEditing.attachments!.map((item) => (
-                          <span
-                            key={item.attachment_id}
-                            className="kb-attachment-chip"
-                          >
-                            {item.file_name}
-                            <button
-                              type="button"
-                              title="Вставить ссылку на файл в текст"
-                              onClick={() => insertKbMarker(item.attachment_id)}
-                            >
-                              В текст
-                            </button>
-                            <button
-                              type="button"
-                              className="kb-danger"
-                              onClick={() => void removeKbAttachment(item)}
-                            >
-                              Удалить
-                            </button>
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    <label className="kb-upload">
-                      {kbUploading ? "Загружаем…" : "Прикрепить файлы"}
-                      <input
-                        type="file"
-                        multiple
-                        disabled={kbUploading}
-                        onChange={(event) => {
-                          if (kbEditing) {
-                            void uploadKbFiles(kbEditing, event.target.files);
-                          }
-                          event.target.value = "";
-                        }}
-                      />
-                    </label>
-                  </div>
-                  <div className="kb-editor-actions">
-                    <button type="submit">Сохранить</button>
-                    <button type="button" onClick={() => setKbEditing(null)}>
-                      Отмена
-                    </button>
-                  </div>
-                </form>
-              ) : (
-                <article className="kb-view">
-                  <h2>{kbSelected.title}</h2>
-                  {(kbSelected.created_by || kbSelected.updated_by) && (
-                    <p className="kb-attribution">
-                      Создал: {kbSelected.created_by || "—"} ·{" "}
-                      {kbSelected.created_at ? kbStamp(kbSelected.created_at) : "—"}
-                      {kbSelected.updated_by
-                        ? ` · Изменил: ${kbSelected.updated_by} · ${kbStamp(kbSelected.updated_at)}`
-                        : ""}
-                    </p>
-                  )}
-                  <div
-                    className={`kb-view-body ${kbDragOver ? "kb-drag-over" : ""}`}
-                    onDragOver={(event) => {
-                      event.preventDefault();
-                      setKbDragOver(true);
-                    }}
-                    onDragLeave={() => setKbDragOver(false)}
-                    onDrop={(event) => handleKbDrop(event, false)}
-                    onPaste={handleKbPaste}
-                  >
-                    <KbBody
-                      body={kbSelected.body}
-                      attachments={kbSelected.attachments ?? []}
-                      token={auth.token}
-                      onDownload={(item) => void downloadKbAttachment(item)}
-                    />
-                  </div>
-                  {(kbSelected.attachments?.length ?? 0) > 0 && (
-                    <div className="kb-attachments">
-                      {kbSelected.attachments!.map((item) => (
-                        <span
-                          key={item.attachment_id}
-                          className="kb-attachment-chip"
-                        >
-                          <button
-                            className="kb-attachment-name"
-                            title="Скачать"
-                            onClick={() => void downloadKbAttachment(item)}
-                          >
-                            {item.file_name} ·{" "}
-                            {Math.max(1, Math.round(item.size_bytes / 1024))} КБ
-                          </button>
-                          {/* Owner (2026-11-26): insert from the view too —
-                              switches to the editor with the marker added. */}
-                          <button
-                            type="button"
-                            title="Вставить в текст"
-                            onClick={() => {
-                              setKbEditing({
-                                ...kbSelected,
-                                body: `${kbSelected.body} attachment:${item.attachment_id}`,
-                              });
-                            }}
-                          >
-                            В текст
-                          </button>
-                        </span>
-                       ))}
-                     </div>
-                   )}
-                   {/* Owner (2026-11-26): attaching happens in the EDITOR
-                       only — the view keeps read-only chips. */}
-                   <div className="kb-editor-actions">
-                    <button onClick={() => setKbEditing(kbSelected)}>
-                      Изменить
-                    </button>
-                    <button
-                      className="kb-danger"
-                      onClick={() => void deleteKbArticle(kbSelected)}
-                    >
-                      Удалить
-                    </button>
-                    <button
-                      className="kb-history-button"
-                      title="Кто и когда создавал, изменял, удалял"
-                      onClick={() => void openKbHistory(kbSelected)}
-                    >
-                      <svg viewBox="0 0 24 24" aria-hidden="true">
-                        <circle cx="12" cy="12" r="9" />
-                        <path d="M12 7v5l3.5 2" />
-                      </svg>
-                      История
-                    </button>
-                  </div>
-                </article>
-              )
-            ) : (
-              <div className="kb-empty-state">
-                <h2>{kbArticles.length ? "Выберите статью" : "База знаний пуста"}</h2>
-                <p>
-                  Выберите статью слева или создайте новую — статьи
-                  подставляются в подсказки композера.
-                </p>
-              </div>
-            )}
-          </section>
-        </div>
-      )}
-      {kbHistoryFor && (
-        <div
-          className="modal-backdrop"
-          onClick={() => setKbHistoryFor(null)}
-          role="presentation"
-        >
-          <div
-            className="modal kb-history-modal"
-            role="dialog"
-            aria-label="История статьи"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="modal-title">История · {kbHistoryFor.title}</div>
-            <div className="kb-history-list">
-              {kbHistory.map((event, index) => (
-                <div className="kb-history-row" key={index}>
-                  <strong>{event.action}</strong>
-                  <span>
-                    {event.actor_name || "—"} · {kbStamp(event.created_at)}
-                  </span>
-                </div>
-              ))}
-              {!kbHistory.length && (
-                <p className="admin-muted">
-                  Событий нет — статья создана до ведения истории
-                </p>
-              )}
-            </div>
-            <button className="quiet-action" onClick={() => setKbHistoryFor(null)}>
-              Закрыть
-            </button>
-          </div>
+      {kbVisited && (
+        <div className="kb-workspace-root" hidden={!kbLibraryOpen}>
+          <KnowledgeBaseWorkspace
+            key={auth.token}
+            token={auth.token}
+            active={kbLibraryOpen}
+            onArticlesChange={updateKbHints}
+            onClose={() => setKbLibraryOpen(false)}
+          />
         </div>
       )}
       {movesOpen && current && (
@@ -3280,7 +2716,7 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="modal-title">
-              Перемещения · #{shortId(current.ticket_id)}
+              Перемещения · #<TicketId id={current.ticket_id} />
             </div>
             <div className="moves-list">
               {assignmentHistory.map((event) => (
@@ -3290,7 +2726,7 @@ export default function App() {
                 >
                   {moveText(event, assignmentName)}
                   <time>
-                    {new Date(event.created_at).toLocaleString("ru-RU")}
+                    {formatMoscow(event.created_at)}
                   </time>
                 </div>
               ))}
@@ -3324,7 +2760,7 @@ export default function App() {
               ×
             </button>
             <div className="modal-title">
-              Статусы и SLA · #{shortId(slaTicket.ticket_id)}
+              Статусы и SLA · #<TicketId id={slaTicket.ticket_id} />
             </div>
             <div className="sla-modal-summary">
               {slaTicket.sla?.breached_at ? (
@@ -3334,10 +2770,7 @@ export default function App() {
               ) : slaTicket.sla?.deadline ? (
                 <span className="sla-ok-banner">
                   Ответ до{" "}
-                  {new Intl.DateTimeFormat("ru-RU", {
-                    hour: "2-digit",
-                    minute: "2-digit",
-                  }).format(new Date(slaTicket.sla.deadline))}
+                  {formatMoscow(slaTicket.sla.deadline)}
                 </span>
               ) : (
                 <span className="sla-idle-banner">Часы SLA не идут</span>
@@ -3362,19 +2795,10 @@ export default function App() {
               {slaEvents.map((event, index) => (
                 <div className="sla-event" key={`${event.kind}-${index}`}>
                   <span>
-                    {event.kind === "sla_breached"
-                      ? "SLA просрочен"
-                      : event.kind === "sla_met"
-                        ? "Ответ оператора — SLA выполнен"
-                        : `${statusName[(event.from_status || "") as Ticket["status"]] || event.from_status} → ${statusName[(event.to_status || "") as Ticket["status"]] || event.to_status}`}
+                    {formatSlaHistoryEvent(event)}
                   </span>
                   <time>
-                    {new Intl.DateTimeFormat("ru-RU", {
-                      day: "numeric",
-                      month: "short",
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    }).format(new Date(event.changed_at))}
+                    {formatMoscow(event.changed_at)}
                   </time>
                 </div>
               ))}
@@ -3388,939 +2812,43 @@ export default function App() {
           </div>
         </div>
       )}
-      {resolveOpen && current && (
-        <div
-          className="modal-backdrop"
-          onClick={() => setResolveOpen(false)}
-          role="presentation"
-        >
-          <div
-            className="modal ad-modal"
-            role="dialog"
-            aria-label="Закрыть обращение"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="modal-title">
-              Закрыть обращение · #{shortId(current.ticket_id)}
-            </div>
-            <label className="resolve-label" htmlFor="resolve-category">
-              Категория обращения
-              <select
-                id="resolve-category"
-                value={resolveCategoryId}
-                onChange={(e) => {
-                  setResolveCategoryId(e.target.value);
-                  setResolveThemeId("");
-                }}
-              >
-                <option value="">Выберите категорию</option>
-                {categories
-                  .filter((c) => c.is_active && !c.parent_id)
-                  .map((category) => (
-                    <option key={category.category_id} value={category.category_id}>
-                      {category.name}
-                    </option>
-                  ))}
-              </select>
-            </label>
-            <label className="resolve-label" htmlFor="resolve-theme">
-              Тема обращения
-              <select
-                id="resolve-theme"
-                value={resolveThemeId}
-                disabled={!resolveCategoryId}
-                onChange={(e) => setResolveThemeId(e.target.value)}
-              >
-                <option value="">Без темы</option>
-                {categories
-                  .filter(
-                    (c) =>
-                      c.is_active && c.parent_id === resolveCategoryId,
-                  )
-                  .map((theme) => (
-                    <option key={theme.category_id} value={theme.category_id}>
-                      {theme.name}
-                    </option>
-                  ))}
-              </select>
-            </label>
-            <button
-              className="resolve-submit"
-              disabled={!resolveCategoryId}
-              onClick={() => {
-                void (async () => {
-                  try {
-                    await updateCategory(resolveThemeId || resolveCategoryId);
-                    await action("resolve");
-                    setResolveOpen(false);
-                  } catch (e) {
-                    setError(
-                      e instanceof Error ? e.message : "Не удалось решить обращение",
-                    );
-                  }
-                })();
-              }}
-            >
-              Закрыть
-            </button>
-            <button
-              className="quiet-action"
-              onClick={() => setResolveOpen(false)}
-            >
-              Отмена
-            </button>
-          </div>
-        </div>
-      )}
-      {historyOpen && current && (
-        <div
-          className="modal-backdrop"
-          onClick={() => setHistoryOpen(false)}
-          role="presentation"
-        >
-          <div
-            className="modal wide ad-modal"
-            role="dialog"
-            aria-label="Прошлые обращения пользователя"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <button
-              className="modal-close"
-              aria-label="Закрыть"
-              onClick={() => setHistoryOpen(false)}
-            >
-              ×
-            </button>
-            {historyDetail ? (
-              <>
-                <button
-                  className="quiet-action"
-                  onClick={() => setHistoryDetail(null)}
-                >
-                  ← К списку обращений
-                </button>
-                <div className="modal-title">
-                  #{shortId(historyDetail.ticket_id)} ·{" "}
-                  {statusName[historyDetail.status]}
-                </div>
-                <div className="muted history-meta">
-                  Открыто{" "}
-                  {new Date(historyDetail.created_at).toLocaleString("ru-RU")}
-                  {historyDetail.tags.length
-                    ? ` · ${historyDetail.tags.join(" · ")}`
-                    : ""}
-                  {historyDetail.assignee_id
-                    ? ` · Оператор #${shortId(historyDetail.assignee_id)}`
-                    : ""}
-                </div>
-                <div className="history-messages">
-                  <HistoryMessages
-                    messages={historyDetail.messages ?? []}
-                    onDownload={(attachment) => void downloadAttachment(attachment)}
-                  />
-                </div>
-              </>
-            ) : (
-              <>
-                <div className="modal-title">
-                  Прошлые обращения этого пользователя
-                </div>
-                {previousTickets.length ? (
-                  previousTickets.map((ticket) => (
-                    <button
-                      key={ticket.ticket_id}
-                      className="past-ticket"
-                      onClick={() => void openHistoryDetail(ticket.ticket_id)}
-                    >
-                      <span>
-                        #{shortId(ticket.ticket_id)} · {statusName[ticket.status]}
-                      </span>
-                      <span className="muted">
-                        {ticket.tags.length ? ticket.tags.join(" · ") : "Без тегов"}
-                      </span>
-                      <time>{new Date(ticket.updated_at).toLocaleDateString("ru-RU")}</time>
-                    </button>
-                  ))
-                ) : (
-                  <div className="past-empty">Других обращений нет.</div>
-                )}
-              </>
-            )}
-          </div>
-        </div>
-      )}
-      {teamOpen && (
-        <div
-          className="modal-backdrop"
-          onClick={() => {
-            setTeamOpen(false);
-            setTeamMember(null);
-            setTeamTicket(null);
+      {resolveOpen && resolveOpen.ticketId === selectedId && resolveOpen.token === auth.token && (
+        <InteractionResolveDialog key={`${resolveOpen.token}:${resolveOpen.ticketId}`}
+          ticketId={resolveOpen.ticketId} token={resolveOpen.token} categories={categories}
+          isCurrent={() => selectedRef.current === resolveOpen.ticketId && readCredentials().token === resolveOpen.token}
+          onClose={() => setResolveOpen(null)}
+          onResolved={() => {
+            setInteractionRevisions(previous => ({ ...previous, [resolveOpen.userId]: (previous[resolveOpen.userId] ?? 0) + 1 }));
+            setResolveOpen(null);
+            selectedRef.current = null;
+            setSelectedId(null);
+            setCurrent(null);
+            setToast("Тикет решён");
+            void sync();
           }}
-          role="presentation"
-        >
-          <div
-            className="modal team-modal"
-            role="dialog"
-            aria-label="Команда"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Owner (2026-11-20): a close button on the team window. */}
-            <button
-              className="modal-close"
-              aria-label="Закрыть"
-              onClick={() => {
-                setTeamOpen(false);
-                setTeamMember(null);
-                setTeamTicket(null);
-              }}
-            >
-              ×
-            </button>
-            {teamMember ? (
-              teamTicket ? (
-                <>
-                  <button
-                    className="quiet-action"
-                    onClick={() => setTeamTicket(null)}
-                  >
-                    ← К чатам {teamMember.display_name || teamMember.email}
-                  </button>
-                  <div className="modal-title">
-                    #{shortId(teamTicket.ticket_id)} ·{" "}
-                    {statusName[teamTicket.status]}
-                  </div>
-                  <div className="muted history-meta">
-                    Открыто{" "}
-                    {new Date(teamTicket.created_at).toLocaleString("ru-RU")}
-                    {teamTicket.tags.length
-                      ? ` · ${teamTicket.tags.join(" · ")}`
-                      : ""}
-                  </div>
-                  <div className="history-messages">
-                    <HistoryMessages
-                      messages={teamTicket.messages ?? []}
-                      onDownload={(attachment) => void downloadAttachment(attachment)}
-                    />
-                  </div>
-                </>
-              ) : (
-                <>
-                  {/* Owner (2026-11-20): the arrow sits right above the
-                      title, not in the far corner of the window. */}
-                  <button
-                    className="modal-arrow"
-                    aria-label="К команде"
-                    onClick={() => setTeamMember(null)}
-                  >
-                    ←
-                  </button>
-                  <div className="modal-title">
-                    {teamMember.display_name || teamMember.email}
-                  </div>
-                  <div className="muted history-meta">
-                    {teamMember.email}
-                    {" · "}
-                    {presenceLabels[teamMember.presence_status]}
-                    {" · "}
-                    {fmtDuration(
-                      nowTs - new Date(teamMember.presence_since).getTime(),
-                    )}
-                  </div>
-                  <div className="team-member-load">
-                    <span
-                      className={`count-pill ${teamMember.open_tickets >= teamMember.max_active_tickets ? "full" : ""}`}
-                    >
-                      {teamMember.open_tickets}/{teamMember.max_active_tickets}
-                    </span>
-                    <span className="muted">активных обращений</span>
-                    <RatingBadge value={teamMember.avg_rating} />
-                  </div>
-                  <div className="modal-title small">Текущие чаты</div>
-                  {/* Owner (2026-11-20): only ACTIVE chats in the team
-                      member view — closed ones live in История. */}
-                  {teamTickets.filter(
-                    (ticket) =>
-                      !["RESOLVED", "CLOSED", "CANCELLED"].includes(ticket.status),
-                  ).length ? (
-                    teamTickets
-                      .filter(
-                        (ticket) =>
-                          !["RESOLVED", "CLOSED", "CANCELLED"].includes(
-                            ticket.status,
-                          ),
-                      )
-                      .map((ticket) => (
-                      <button
-                        key={ticket.ticket_id}
-                        className="past-ticket"
-                        onClick={() => void openTeamTicket(ticket.ticket_id)}
-                      >
-                        <span>
-                          #{shortId(ticket.ticket_id)} ·{" "}
-                          {statusName[ticket.status]}
-                        </span>
-                        <span className="muted">
-                          {ticket.tags.length
-                            ? ticket.tags.join(" · ")
-                            : "Без тегов"}
-                        </span>
-                        <time>{ago(ticket.updated_at)}</time>
-                      </button>
-                    ))
-                  ) : (
-                    <div className="past-empty">Активных чатов нет.</div>
-                  )}
-                </>
-              )
-            ) : (
-              <>
-                <div className="modal-title">
-                  Команда · статусы и нагрузка
-                </div>
-                 {/* Owner (2026-11-25): OFFLINE colleagues are hidden —
-                     only Активен / Обед / Перерыв are listed. */}
-                {team
-                  .filter((member) => member.presence_status !== "OFFLINE")
-                  .map((member) => (
-                  <button
-                    key={member.operator_id}
-                    className="team-row clickable"
-                    onClick={() => void openTeamMember(member)}
-                    title="Открыть чаты и нагрузку сотрудника"
-                  >
-                    <span className="profile-avatar small">
-                      {initials(member.display_name || member.email)}
-                    </span>
-                    <span className="colleague-name">
-                      {/* Owner (2026-11-26): the rating rides next to the
-                          name (one line), the email stays below. */}
-                      <span className="colleague-name-line">
-                        {member.display_name || member.email}
-                        <RatingBadge value={member.avg_rating} />
-                      </span>
-                      <span className="muted">{member.email}</span>
-                    </span>
-                    <span className="team-presence">
-                      <i
-                        className={`presence-dot ${member.presence_status.toLowerCase()}`}
-                      />
-                      {presenceLabels[member.presence_status]}
-                      <span className="muted">
-                        {fmtDuration(
-                          nowTs - new Date(member.presence_since).getTime(),
-                        )}
-                      </span>
-                    </span>
-                    <span
-                      className={`count-pill ${member.open_tickets >= member.max_active_tickets ? "full" : ""}`}
-                      title="Активных обращений из лимита"
-                    >
-                      {member.open_tickets}/{member.max_active_tickets}
-                    </span>
-                  </button>
-                ))}
-                {!team.some((member) => member.presence_status !== "OFFLINE") && (
-                  <div className="past-empty">Все сотрудники сейчас офлайн.</div>
-                )}
-              </>
-            )}
-            <button className="quiet-action" onClick={() => setTeamOpen(false)}>
-              Закрыть
-            </button>
-          </div>
+        />
+      )}
+      {teamVisited && (
+        <div className="teams-workspace-root" hidden={!teamOpen}>
+          <TeamsWorkspace token={auth.token} active={teamOpen} onBack={backToWork} ratingInvalidation={ratingInvalidation} refreshKey={teamRefreshKey} />
         </div>
       )}
-      {adOpen && (
-        <div
-          className="modal-backdrop"
-          onClick={() => {
-            setAdOpen(false);
-            setAdDetail(null);
-          }}
-          role="presentation"
-        >
-          <div
-            className="modal wide ad-modal"
-            role="dialog"
-            aria-label="Полная информация из AD"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <button
-              className="modal-close"
-              aria-label="Закрыть"
-              onClick={() => setAdOpen(false)}
-            >
-              ×
-            </button>
-            {adDetail ? (
-              <>
-                <div className="ad-card-head">
-                  {adDetail.photo ? (
-                    <img className="ad-card-photo" src={adDetail.photo} alt="" />
-                  ) : (
-                    <span className="profile-avatar">
-                      {initials(adDetail.full_name || adDetail.login)}
-                    </span>
-                  )}
-                  <div>
-                    <div className="modal-title">
-                      {adDetail.full_name || adDetail.login}
-                    </div>
-                  </div>
-                </div>
-                <div className="ad-search-row">
-                  <svg viewBox="0 0 24 24" aria-hidden="true" className="ad-search-icon">
-                    <circle cx="11" cy="11" r="6.5" />
-                    <path d="m20 20-4.4-4.4" />
-                  </svg>
-                  <input
-                    placeholder="Поиск по группам…"
-                    value={adGroupQuery}
-                    onChange={(e) => setAdGroupQuery(e.target.value)}
-                  />
-                </div>
-                <div className="modal-title small">Основные данные</div>
-                <div className="ad-table">
-                  {[
-                    ["Должность", adDetail.title],
-                    ["Отдел", adDetail.department],
-                    ["Компания", adDetail.company],
-                    ["Логин", adDetail.login],
-                    ["Почта", adDetail.email],
-                    ["Телефон", adDetail.phone],
-                    ["Мобильный", adDetail.mobile],
-                    ["Руководитель", adDetail.manager],
-                    [
-                      "Пароль изменён",
-                      adDetail.password_changed_at
-                        ? new Date(adDetail.password_changed_at).toLocaleDateString("ru-RU")
-                        : "",
-                    ],
-                    [
-                      "Пароль истекает",
-                      adDetail.password_expires_at
-                        ? `${Math.ceil(
-                            (new Date(adDetail.password_expires_at).getTime() -
-                              Date.now()) /
-                              86400000,
-                          )} дн.`
-                        : "",
-                    ],
-                  ]
-                    .filter(([, value]) => value)
-                    .map(([label, value]) => (
-                      <div className="ad-table-row" key={label}>
-                        <span className="ad-table-label">{label}</span>
-                        <span className="ad-table-value">{value}</span>
-                      </div>
-                    ))}
-                  <div className="ad-table-row">
-                    <span className="ad-table-label">Состояние УЗ</span>
-                    <span
-                      className={`ad-table-value ${adDetail.disabled || adDetail.locked ? "ad-status-bad" : "ad-status-ok"}`}
-                    >
-                      {adDetail.disabled
-                        ? "Отключена"
-                        : adDetail.locked
-                          ? "Заблокирована"
-                          : "Активна"}
-                    </span>
-                  </div>
-                </div>
-                <div className="modal-title small">
-                  Группы ({adGroupsFiltered.length})
-                </div>
-                <div className="ad-table">
-                  {adGroupsFiltered.map((group) => (
-                    <div className="ad-table-row" key={group.name}>
-                      <span className="ad-group-name">{group.name}</span>
-                      <span className="ad-table-value ad-group-desc">
-                        {group.description || "—"}
-                      </span>
-                    </div>
-                  ))}
-                  {!adGroupsFiltered.length && (
-                    <div className="ad-table-row">
-                      <span className="ad-table-value">Не найдено</span>
-                    </div>
-                  )}
-                </div>
-              </>
-            ) : adSearching ? (
-              <div className="ad-loading">
-                <span className="ad-spinner" />
-                Загружаем данные из AD…
-              </div>
-            ) : (
-              <div className="past-empty">
-                Не удалось получить данные из AD.
-                <button className="quiet-action" onClick={() => setAdOpen(false)}>
-                  Закрыть
-                </button>
-              </div>
-            )}
-          </div>
+      {userDetails && userDetails.token === auth.token && (
+        <UserDetailsDialog user={userDetails} token={auth.token} load={loadUserDetails} onClose={() => setUserDetails(null)}
+          initialTab={userDetails.initialTab} interactionRefreshKey={interactionRefreshKey(userDetails.userId)}
+        />
+      )}
+      {historyVisited && (
+        <div className="history-workspace-root" hidden={!historyPage}>
+          <HistoryWorkspace key={auth.token} token={auth.token} mode="global" active={historyPage} onBack={backToWork} loadUserDetails={loadUserDetails} />
         </div>
       )}
-      {historyPage && (
-        <div className="history-page" role="region" aria-label="История обращений">
-          <header className="history-page-header">
-            <div>
-              <p className="eyebrow">SUPPORT HUB</p>
-              <h1>История обращений</h1>
-            </div>
-          </header>
-          <div className="history-tools">
-            <div className="history-tool">
-              <button
-                type="button"
-                className={`icon-button ${historyPopover === "date" ? "active-icon" : ""}`}
-                title="Период дат"
-                aria-label="Период дат"
-                onClick={() =>
-                  setHistoryPopover(historyPopover === "date" ? null : "date")
-                }
-              >
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <rect x="3.5" y="5" width="17" height="15.5" rx="2" />
-                  <path d="M3.5 9.5h17M8 3v4m8-4v4" />
-                </svg>
-                {(historyFilters.from || historyFilters.to) && (
-                  <i className="tool-dot" />
-                )}
-              </button>
-              {historyPopover === "date" && (
-                <div className="history-popover date-popover">
-                  <HistoryCalendar
-                    from={historyFilters.from}
-                    to={historyFilters.to}
-                    onApply={(from, to) => {
-                      setHistoryFilters((f) => ({ ...f, from, to }));
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="quiet-action"
-                    onClick={() => setHistoryPopover(null)}
-                  >
-                    Готово
-                  </button>
-                </div>
-              )}
-            </div>
-              <div
-                className={`history-inline-search ${historyPopover === "search" ? "open" : ""}`}
-              >
-                <select
-                  aria-label="Тип поиска"
-                  tabIndex={historyPopover === "search" ? 0 : -1}
-                  value={historyFilters.searchType}
-                  onChange={(e) =>
-                    setHistoryFilters({
-                      ...historyFilters,
-                      searchType: e.target.value as HistorySearchType,
-                    })
-                  }
-                >
-                  {(Object.keys(historySearchLabels) as HistorySearchType[]).map(
-                    (type) => (
-                      <option key={type} value={type}>
-                        {historySearchLabels[type]}
-                      </option>
-                    ),
-                  )}
-                </select>
-                <input
-                  ref={historySearchRef}
-                  tabIndex={historyPopover === "search" ? 0 : -1}
-                  placeholder={
-                    historyFilters.searchType === "name"
-                      ? "Фамилия или имя"
-                      : historyFilters.searchType === "login"
-                        ? "логин"
-                        : historyFilters.searchType === "email"
-                          ? "email"
-                          : historyFilters.searchType === "text"
-                            ? "текст из сообщения"
-                            : "первые символы ID"
-                  }
-                  value={historyFilters.query}
-                  onChange={(e) =>
-                    setHistoryFilters({ ...historyFilters, query: e.target.value })
-                  }
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void runHistorySearch();
-                  }}
-                />
-              </div>
-              <div className="history-tool">
-                <button
-                  type="button"
-                  className={`icon-button ${historyPopover === "search" ? "active-icon" : ""}`}
-                  title="Поиск"
-                  aria-label="Поиск"
-                  onClick={() => {
-                    const opening = historyPopover !== "search";
-                    setHistoryPopover(opening ? "search" : null);
-                    if (opening) {
-                      requestAnimationFrame(() =>
-                        requestAnimationFrame(() => historySearchRef.current?.focus()),
-                      );
-                    }
-                  }}
-                >
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <circle cx="11" cy="11" r="6.5" />
-                    <path d="m16 16 4.5 4.5" />
-                  </svg>
-                  {historyFilters.query.trim() && <i className="tool-dot" />}
-                </button>
-              </div>
-              <div className="history-tool">
-                <button
-                  type="button"
-                  className={`icon-button ${historyPopover === "operator" ? "active-icon" : ""}`}
-                  title="Оператор"
-                  aria-label="Оператор"
-                  onClick={() =>
-                    setHistoryPopover(
-                      historyPopover === "operator" ? null : "operator",
-                    )
-                  }
-                >
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <circle cx="12" cy="8" r="3.5" />
-                    <path d="M5 19.5c.8-3.6 3.5-5.5 7-5.5s6.2 1.9 7 5.5" />
-                  </svg>
-                  {historyFilters.operator && <i className="tool-dot" />}
-                </button>
-                {historyPopover === "operator" && (
-                  <div className="history-popover">
-                    <label>
-                      Оператор
-                      <select
-                        value={historyFilters.operator}
-                        onChange={(e) =>
-                          setHistoryFilters({
-                            ...historyFilters,
-                            operator: e.target.value,
-                          })
-                        }
-                      >
-                        <option value="">Все</option>
-                        <option value="me">Только мои</option>
-                        <option value="unassigned">Без назначения</option>
-                        {colleagues.map((colleague) => (
-                          <option
-                            key={colleague.operator_id}
-                            value={colleague.operator_id}
-                          >
-                            {colleague.display_name || colleague.email}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <button
-                      type="button"
-                      className="quiet-action"
-                      onClick={() => setHistoryPopover(null)}
-                    >
-                      Готово
-                    </button>
-                  </div>
-                )}
-              </div>
-              <button
-                type="button"
-                className="history-find"
-                disabled={historyLoading}
-                onClick={() => void runHistorySearch()}
-              >
-                Найти
-              </button>
-              <button
-                type="button"
-                className="history-find"
-                disabled={historyLoading}
-                title="Скачать результаты поиска в Excel"
-                onClick={() => void exportHistory().catch((cause: unknown) =>
-                  setError(cause instanceof Error ? cause.message : "Не удалось выгрузить Excel"),
-                )}
-              >
-                Excel
-              </button>
-              <button
-                type="button"
-                className="quiet-action"
-                onClick={() => {
-                  setHistoryFilters(emptyHistoryFilters);
-                  setHistoryResults([]);
-                  setHistorySearched(false);
-                  setHistoryPageTicket(null);
-                }}
-              >
-                Сбросить
-              </button>
-          </div>
-          {historyPageTicket ? (
-            <div className="history-detail">
-              {/* Owner (2026-11-19): full-width "Назад" row above the
-                  history + details columns. */}
-              <button
-                type="button"
-                className="history-back"
-                onClick={() => setHistoryPageTicket(null)}
-              >
-                Назад
-              </button>
-              <div className="history-detail-columns">
-              <div className="history-detail-chat">
-                <div className="modal-title">
-                  #{shortId(historyPageTicket.ticket_id)} ·{" "}
-                  {statusName[historyPageTicket.status]}
-                </div>
-                <div className="history-messages">
-                  <HistoryMessages
-                    messages={historyPageTicket.messages ?? []}
-                    onDownload={(attachment) => void downloadAttachment(attachment)}
-                  />
-                  {!(historyPageTicket.messages ?? []).length && (
-                    <div className="past-empty">Сообщений нет.</div>
-                  )}
-                </div>
-              </div>
-              {/* Owner (2026-11-19): the aside mirrors the workspace
-                  details-panel sections (data / moves / SLA / tags / status). */}
-              <aside className="history-detail-info">
-                <div className="details-header">
-                  <h3>Детали обращения</h3>
-                </div>
-                <section className="detail-section">
-                  <div className="detail-label">ОСНОВНЫЕ ДАННЫЕ</div>
-                  {/* Owner (2026-11-19): compact fact blocks. */}
-                  <div className="history-fact-block">
-                    <div className="history-fact-title">Пользователь</div>
-                    <div className="history-fact">
-                      <span>ФИО</span>
-                      <strong>
-                        {historyPageTicket.user_ad?.full_name ||
-                          historyPageTicket.user_name ||
-                          shortId(historyPageTicket.user_id)}
-                      </strong>
-                    </div>
-                    <div className="history-fact">
-                      <span>Логин</span>
-                      <strong>{historyPageTicket.user_ad?.login || "—"}</strong>
-                    </div>
-                    <div className="history-fact">
-                      <span>Почта</span>
-                      <strong>{historyPageTicket.user_ad?.email || "—"}</strong>
-                    </div>
-                    <div className="history-fact">
-                      <span>Руководитель</span>
-                      <strong>
-                        {historyPageTicket.user_ad?.manager || "—"}
-                      </strong>
-                    </div>
-                  </div>
-                  <div className="history-fact-block">
-                    <div className="history-fact-title">Оператор</div>
-                    <div className="history-fact">
-                      <span>ФИО</span>
-                      <strong>
-                        {historyPageTicket.assignee_name || "—"}
-                      </strong>
-                    </div>
-                    <div className="history-fact">
-                      <span>Логин</span>
-                      <strong>
-                        {historyPageTicket.assignee_email
-                          ? historyPageTicket.assignee_email.split("@")[0]
-                          : "—"}
-                      </strong>
-                    </div>
-                    <div className="history-fact">
-                      <span>Почта</span>
-                      <strong>{historyPageTicket.assignee_email || "—"}</strong>
-                    </div>
-                  </div>
-                  <div className="history-fact-block">
-                    <div className="history-fact-title">Чат</div>
-                    <div className="history-fact">
-                      <span>Создан</span>
-                      <strong>
-                        {new Date(historyPageTicket.created_at).toLocaleString(
-                          "ru-RU",
-                        )}
-                      </strong>
-                    </div>
-                    <div className="history-fact">
-                      <span>Закрыт</span>
-                      <strong>
-                        {[
-                          "RESOLVED",
-                          "CLOSED",
-                          "CANCELLED",
-                        ].includes(historyPageTicket.status)
-                          ? new Date(historyPageTicket.updated_at).toLocaleString(
-                              "ru-RU",
-                            )
-                          : "—"}
-                      </strong>
-                    </div>
-                    <div className="history-fact">
-                      <span>Времени затрачено</span>
-                      <strong>
-                        {fmtDuration(
-                          new Date(historyPageTicket.updated_at).getTime() -
-                            new Date(historyPageTicket.created_at).getTime(),
-                        )}
-                      </strong>
-                    </div>
-                  </div>
-                </section>
-                <section className="detail-section">
-              {current?.user_rating ? (
-                <section className="detail-section">
-                  <div className="detail-label">ОЦЕНКА ПОЛЬЗОВАТЕЛЯ</div>
-                  <div className="user-rating-row">
-                    <span className="user-rating-stars">
-                      {"★".repeat(current.user_rating)}
-                      {"☆".repeat(5 - current.user_rating)}
-                    </span>
-                    <span className="muted">{current.user_rating}/5</span>
-                  </div>
-                </section>
-              ) : null}
-              <div className="detail-label">ПЕРЕМЕЩЕНИЯ</div>
-                  <div className="assignment-history">
-                    <span className="history-line" />
-                    {(historyMovesExpanded
-                      ? historyMoves
-                      : historyMoves.slice(0, 3)
-                      ).map((event) => (
-                      <div
-                        className="history-event"
-                        key={`${event.created_at}-${event.actor_id}`}
-                      >
-                        {moveText(event, (id) => shortId(id))}
-                        <time>{ago(event.created_at)}</time>
-                      </div>
-                    ))}
-                    {!historyMoves.length && (
-                      <div className="history-event">Перемещений пока не было</div>
-                    )}
-                  </div>
-                  {/* Owner (2026-11-19): always present, like in the workspace. */}
-                  <button
-                    className="quiet-action"
-                    onClick={() =>
-                      setHistoryMovesExpanded(!historyMovesExpanded)
-                    }
-                  >
-                    {historyMovesExpanded
-                      ? "Свернуть"
-                      : "Посмотреть полностью"}
-                  </button>
-                </section>
-                <section className="detail-section">
-                  {/* Owner (2026-11-19): SLA works for any ticket now. */}
-                  <div className="detail-label">SLA</div>
-                  <button
-                    type="button"
-                    className="sla-card history-sla-card"
-                    onClick={() => void openSlaHistory(historyPageTicket)}
-                  >
-                    <span className="sla-card-title">SLA</span>
-                    <span className="sla-card-sub">
-                      Посмотреть статусы и SLA
-                    </span>
-                  </button>
-                </section>
-                <section className="detail-section">
-                  <div className="detail-label">ТЕГИ</div>
-                  <div className="tag-list">
-                    {historyPageTicket.tags.length ? (
-                      historyPageTicket.tags.map((tag) => (
-                        <span className="tag" key={tag}>
-                          {tag}
-                        </span>
-                      ))
-                    ) : (
-                      <span className="muted">Без тегов</span>
-                    )}
-                  </div>
-                </section>
-                <section className="detail-section">
-                  <div
-                    className={`status-card ${historyPageTicket.status.toLowerCase()}`}
-                  >
-                    <span className="status-card-dot" />
-                    <span className="status-card-name">
-                      {statusName[historyPageTicket.status]}
-                    </span>
-                  </div>
-                </section>
-              </aside>
-              </div>
-            </div>
-          ) : (
-            <div className="history-table-wrap">
-              {historyLoading && <div className="past-empty">Поиск…</div>}
-              {!historyLoading && !historyResults.length && historySearched && (
-                <div className="past-empty">Ничего не найдено по заданным фильтрам.</div>
-              )}
-              {!historyLoading && !historySearched && (
-                <div className="past-empty">
-                  Задайте период, поиск и оператора через иконки сверху и нажмите
-                  «Найти».
-                </div>
-              )}
-              {historyResults.length > 0 && (
-                <table className="history-table">
-                  <thead>
-                    <tr>
-                      <th>ID</th>
-                      <th>Статус</th>
-                      <th>Приоритет</th>
-                      <th>Пользователь</th>
-                      <th>Оператор</th>
-                      <th>Создано</th>
-                      <th>Обновлено</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {historyResults.map((ticket) => (
-                      <tr
-                        key={ticket.ticket_id}
-                        onClick={() => void openHistoryPageTicket(ticket.ticket_id)}
-                      >
-                        <td>#{shortId(ticket.ticket_id)}</td>
-                        <td>{statusName[ticket.status]}</td>
-                        <td>
-                          {priorityName[ticket.priority.toUpperCase()] || ticket.priority}
-                        </td>
-                        <td>{ticket.user_login || shortId(ticket.user_id)}</td>
-                        <td>
-                          {ticket.assignee_name ||
-                            (ticket.assignee_id
-                              ? ticket.assignee_id === operatorId
-                                ? "Я"
-                                : shortId(ticket.assignee_id)
-                              : "—")}
-                        </td>
-                        <td>{new Date(ticket.created_at).toLocaleString("ru-RU")}</td>
-                        <td>{new Date(ticket.updated_at).toLocaleString("ru-RU")}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          )}
+      {userHistoryScopes.map(scope => (
+        <div className="history-workspace-root" key={`${auth.token}:${scope.userId}:${scope.ticketId}`} hidden={userHistoryKey !== scope.ticketId}>
+          <HistoryWorkspace token={auth.token} mode="user" userId={scope.userId} excludeTicketId={scope.ticketId} active={userHistoryKey === scope.ticketId} onBack={backToWork} loadUserDetails={loadUserDetails} />
         </div>
-      )}
+      ))}
+      <NotificationCenter token={auth.token} theme={theme} store={notifications.store} state={notifications.state} alerts={alerts} openTarget={notificationTarget?.token === auth.token ? notificationTarget : null} />
       {toast && (
         <div className="toast">
           <span>✓</span>

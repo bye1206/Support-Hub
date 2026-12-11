@@ -1,0 +1,32 @@
+.operator-idle {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  display: grid;
+  place-items: center;
+  padding: 2rem;
+  background: #101526;
+  color: #fff;
+  text-align: center;
+}
+
+.operator-idle-content h1 {
+  font-size: clamp(2.5rem, 7vw, 6rem);
+  line-height: 1.1;
+  margin: 0 0 2rem;
+}
+
+.operator-idle-content button {
+  cursor: pointer;
+  border: 0;
+  border-radius: 0.75rem;
+  padding: 1rem 2.5rem;
+  background: #fff;
+  color: #101526;
+  font: inherit;
+  font-size: 1.5rem;
+  font-weight: 700;
+}
+
+.operator-idle-content button:focus-visible { outline: 4px solid #f7d31e; outline-offset: 5px; }
+.operator-idle-content button[aria-disabled="true"] { cursor: wait; opacity: 0.6; }

@@ -53,12 +53,15 @@ export type SlaHistoryEvent = {
   from_status: string | null;
   to_status: string | null;
   changed_at: string;
+  sla_deadline?: string | null;
+  sla_outcome?: "armed" | "stopped" | "on_time" | "late" | "breached" | null;
 };
 
 export type Message = {
   message_id: string;
   sequence_no: number;
   author_type: string;
+  author_operator_id?: string | null;
   // Owner (2026-11-19): WHO wrote the message (operator/user real name).
   author_name?: string | null;
   text: string;
@@ -116,6 +119,26 @@ export const authorLabels: Record<string, string> = {
 
 export const messageHeading = (authorType: string) =>
   authorLabels[authorType] || authorType;
+
+export const operatorAuthorName = (
+  name?: string | null,
+  authorId?: string | null,
+  operatorId?: string | null,
+  operatorName?: string | null,
+) => name?.trim() || (authorId && authorId === operatorId ? operatorName?.trim() : "") || "Оператор";
+
+export function mergeMessages(previous: Message[] = [], incoming: Message[] = []): Message[] {
+  const messages = new Map(previous.map(message => [message.message_id, message]));
+  for (const message of incoming) {
+    const existing = messages.get(message.message_id);
+    messages.set(message.message_id, {
+      ...existing,
+      ...message,
+      author_name: message.author_name?.trim() || existing?.author_name || message.author_name,
+    });
+  }
+  return [...messages.values()].sort((a, b) => a.sequence_no - b.sequence_no);
+}
 
 export const initials = (value: string) =>
   value

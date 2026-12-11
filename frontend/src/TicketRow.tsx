@@ -1,4 +1,5 @@
 import { memo } from "react";
+import TicketId from "./TicketId";
 import { ago, shortFio, shortId, statusName, type Ticket } from "./workspace-model";
 
 type Props = {
@@ -17,12 +18,12 @@ function TicketRowImpl({ ticket, selected, onSelect }: Props) {
     !ticket.assignee_id && ticket.status !== "AI_PROCESSING"
       ? "Не назначен"
       : statusName[ticket.status];
+  // Owner (2026-12-08): the queue row shows the person's FIO only — tags
+  // live in the ticket details, auto-tags must not clutter the list.
   const person =
-    ticket.tags.length
-      ? ticket.tags.join(" · ")
-      : ticket.user_name
-        ? shortFio(ticket.user_name)
-        : `Пользователь ${shortId(ticket.user_id)}`;
+    ticket.user_name
+      ? shortFio(ticket.user_name)
+      : `Пользователь ${shortId(ticket.user_id)}`;
   return (
     <button
       key={ticket.ticket_id}
@@ -30,22 +31,26 @@ function TicketRowImpl({ ticket, selected, onSelect }: Props) {
       onClick={() => onSelect(ticket.ticket_id)}
     >
       <div className="ticket-topline">
-        <span className="ticket-number">#{shortId(ticket.ticket_id)}</span>
-        <span className="ticket-time">{ago(ticket.updated_at)}</span>
+        <span className="ticket-number">#<TicketId id={ticket.ticket_id} /></span>
       </div>
       <div className="ticket-preview">
         <span className="ticket-preview-name">{person}</span>
       </div>
       <div className="ticket-meta">
-        <span
-          className={`status-dot ${ticket.status.toLowerCase()}`}
-          title={statusName[ticket.status]}
-        />
-        {statusLabel && (
-          <span className={`status-text ${ticket.status.toLowerCase()}`}>
-            {statusLabel}
+        <span className="ticket-status-time">
+          <span className="ticket-status">
+            <span
+              className={`status-dot ${ticket.status.toLowerCase()}`}
+              title={statusName[ticket.status]}
+            />
+            {statusLabel && (
+              <span className={`status-text ${ticket.status.toLowerCase()}`}>
+                {statusLabel}
+              </span>
+            )}
           </span>
-        )}
+          <span className="ticket-time">{ago(ticket.updated_at)}</span>
+        </span>
         {!!ticket.unread_from_user && (
           <span
             className="unread-badge"

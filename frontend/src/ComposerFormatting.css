@@ -1,0 +1,95 @@
+.composer.composer-formatting {
+  --cf-text: #303846;
+  --cf-muted: #697384;
+  --cf-line: #e4e7ee;
+  --cf-surface: #fff;
+  --cf-soft: #f5f6f8;
+  --cf-accent: #303846;
+  --cf-tint: #edf0f4;
+  min-width: 0;
+  min-height: 0;
+  max-height: min(60vh, 100%);
+  max-height: min(60dvh, 100%);
+  flex: 0 1 auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  scroll-padding-block: 12px;
+  scrollbar-width: thin;
+  box-sizing: border-box;
+}
+
+.composer.composer-formatting.note-mode {
+  --cf-accent: #b80020;
+  --cf-tint: #fff0f2;
+}
+
+[data-theme="dark"] .composer.composer-formatting {
+  --cf-text: #e8eaed;
+  --cf-muted: #adb5c2;
+  --cf-line: #464c58;
+  --cf-surface: #22262e;
+  --cf-soft: #292e38;
+  --cf-accent: #e8eaed;
+  --cf-tint: #383f4c;
+  color-scheme: dark;
+}
+
+[data-theme="dark"] .composer.composer-formatting.note-mode {
+  --cf-accent: #ff9aa6;
+  --cf-tint: #442731;
+}
+
+.conversation-panel:has(> .composer.composer-formatting) { min-height: 0; max-height: 100dvh; }
+.composer.composer-formatting > form { min-width: 0; }
+.composer.composer-formatting :is(button, input, textarea) { scroll-margin-block: 12px; }
+.composer.composer-formatting.note-mode > form,
+[data-theme="dark"] .composer.composer-formatting.note-mode > form { border-color: var(--cf-accent); }
+.composer-formatting .cf-header { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 6px 10px; margin-bottom: 6px; }
+.composer-formatting .cf-mode-label { min-width: 0; color: var(--cf-accent); font-size: 11px; font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; }
+.composer-formatting .cf-view { display: inline-flex; flex-shrink: 0; margin-left: auto; padding: 2px; border-radius: 7px; background: var(--cf-soft); }
+.composer-formatting .cf-view button { border: 1px solid transparent; border-radius: 5px; padding: 4px 8px; min-height: 28px; background: transparent; color: var(--cf-muted); font: inherit; font-size: 11px; cursor: pointer; }
+.composer-formatting .cf-view button[aria-pressed="true"] { background: var(--cf-surface); border-color: var(--cf-line); color: var(--cf-accent); box-shadow: 0 1px 2px #0000000a; }
+.composer-formatting .composer-bottom { flex-wrap: wrap; justify-content: flex-start; gap: 4px 10px; margin-top: 3px; }
+.composer-formatting .cf-tools { display: flex; align-items: center; flex: 0 1 auto; flex-wrap: wrap; gap: 4px; min-width: 0; padding: 0 2px; }
+.composer-formatting .cf-status { display: flex; align-items: center; justify-content: flex-end; flex: 0 1 auto; flex-wrap: wrap; gap: 6px; min-width: 0; margin-left: auto; }
+.composer-formatting .cf-status .composer-hint { justify-content: flex-end; min-width: 0; }
+.composer-formatting .cf-tool { display: inline-flex; justify-content: center; align-items: center; flex: 0 0 32px; width: 32px; height: 32px; padding: 0; border: 1px solid transparent; border-radius: 6px; color: var(--cf-muted); background: transparent; font: 600 14px/1 system-ui, sans-serif; cursor: pointer; }
+.composer-formatting .cf-tool-bold { font-weight: 800; }
+.composer-formatting .cf-tool-italic { font-family: Georgia, serif; font-style: italic; }
+.composer-formatting .cf-tool-strike { text-decoration: line-through; }
+.composer-formatting .cf-tool-code, .composer-formatting .cf-tool-fence { font-family: monospace; font-size: 12px; }
+.composer-formatting .cf-tool svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.composer-formatting :is(.cf-tool, .cf-view button, .cf-link button):hover:not(:disabled) { color: var(--cf-accent); background: var(--cf-tint); border-color: var(--cf-line); }
+.composer-formatting :is(.cf-tool, .cf-view button, .cf-link button, .cf-link input, .cf-preview):focus-visible { outline: 2px solid var(--cf-accent); outline-offset: 2px; }
+.composer-formatting :is(.cf-tool, .cf-view button, .cf-link button, .cf-link input):disabled { opacity: .45; cursor: not-allowed; }
+.composer.composer-formatting textarea { min-width: 0; max-height: 45dvh; }
+.composer.composer-formatting textarea[hidden] { display: none; }
+.composer.composer-formatting textarea:focus-visible { outline: none; border-color: var(--cf-accent); box-shadow: 0 0 0 1px var(--cf-accent); }
+.composer-formatting .cf-link { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px; padding: 10px; margin-top: 8px; border: 1px solid var(--cf-line); border-radius: 8px; background: var(--cf-soft); color: var(--cf-text); }
+.composer-formatting .cf-link label { display: flex; flex: 1 1 140px; min-width: 0; flex-direction: column; gap: 4px; font-size: 11px; font-weight: 500; }
+.composer-formatting .cf-link input { box-sizing: border-box; width: 100%; min-width: 0; min-height: 32px; padding: 6px 8px; border: 1px solid var(--cf-line); border-radius: 6px; color: var(--cf-text); background: var(--cf-surface); font: inherit; font-size: 13px; }
+.composer-formatting .cf-link-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.composer-formatting .cf-link button { min-height: 32px; padding: 6px 9px; border: 1px solid var(--cf-line); border-radius: 6px; color: var(--cf-text); background: var(--cf-surface); font: inherit; font-size: 11px; cursor: pointer; }
+.composer-formatting .cf-link button:first-child { color: var(--cf-accent); background: var(--cf-tint); font-weight: 600; }
+.composer-formatting .cf-feedback { margin: 8px 0 0; color: #b80020; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+[data-theme="dark"] .composer-formatting .cf-feedback { color: #ff9aa6; }
+.composer-formatting .cf-preview { flex: 1; min-width: 0; min-height: 64px; max-height: 45vh; max-height: 45dvh; overflow: auto; padding: 10px 14px; border: 1px solid var(--cf-line); border-radius: 10px; color: var(--cf-text); background: var(--cf-soft); overflow-wrap: anywhere; font-size: 14px; line-height: 1.55; }
+.composer-formatting.note-mode .cf-preview { background: var(--cf-tint); }
+.composer-formatting .cf-empty { color: var(--cf-muted); font-size: 12px; }
+.composer-formatting .cf-markdown { min-width: 0; }
+.composer-formatting .composer-hint { flex-wrap: wrap; }
+
+@media (max-width: 600px) {
+  .composer.composer-formatting { padding-left: 10px; padding-right: 10px; }
+  .composer-formatting .cf-tools { gap: 3px; padding-inline: 0; }
+  .composer-formatting .cf-header { align-items: flex-start; }
+  .composer-formatting .cf-view { margin-left: auto; }
+  .composer-formatting .composer-row { flex-wrap: wrap; }
+  .composer-formatting .composer-modes { flex: 1 0 100%; padding-bottom: 0; }
+  .composer-formatting .cf-preview { padding: 8px 10px; }
+}
+
+@media (max-width: 390px) {
+  .composer-formatting .character-count { display: inline; }
+}

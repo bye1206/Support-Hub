@@ -1,31 +1,34 @@
-// Owner (2026-11-26): the operator's average rating emblem, shared by the
-// workspace and the admin panel. Above 4.7 — a golden capsule with a
-// crown on top; below — the same capsule, plain color, no crown.
-export function RatingBadge({ value }: { value?: number | null }) {
-  if (value == null) return null;
-  const gold = value > 4.7;
-  if (!gold) {
-    return (
-      <span className="rating-badge" title="Средняя оценка">
-        <span className="rating-capsule plain">
-          <span className="rating-value">{value}</span>
-        </span>
-      </span>
-    );
-  }
+type RatingBadgeProps = {
+  value?: number | null;
+  variant?: "profile" | "compact" | "contextual";
+  label?: string;
+};
+
+const ratingFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
+
+export function RatingBadge({ value, variant = "compact", label = "Рейтинг оператора" }: RatingBadgeProps) {
+  const rated = typeof value === "number" && Number.isFinite(value);
+  const text = rated
+    ? `${ratingFormat.format(value)}/5`
+    : value === null
+      ? variant === "profile" ? "Пока нет оценок" : "Нет оценок"
+      : "Нет данных";
+  const star = (
+    <svg className="rating-star" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+      <path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3l-5.6 2.9 1.1-6.2L3 9.6l6.2-.9L12 3Z" />
+    </svg>
+  );
+
   return (
-    <span className="rating-badge" title="Средняя оценка">
-      <span className="rating-crown-stack">
-        <svg className="rating-crown" viewBox="2 2 20 12" aria-hidden="true">
-          <path
-            d="M2.5 5.5l5 4.2L12 2.5l4.5 7.2 5-4.2-1.8 8H4.3l-1.8-8Z"
-            fill="#e8a10e"
-          />
-        </svg>
-        <span className="rating-capsule">
-          <span className="rating-value gold">{value}</span>
+    <span className={`rating-badge rating-badge--${variant}`} title={`${label}: ${text}`}>
+      {variant === "contextual" ? star : (
+        <span className="rating-label">
+          {star}
+          {variant === "profile" ? label : "Рейтинг"}
+          <span className="rating-separator" aria-hidden="true"> · </span>
         </span>
-      </span>
+      )}
+      <span className={rated ? "rating-value" : "rating-empty"}>{text}</span>
     </span>
   );
 }

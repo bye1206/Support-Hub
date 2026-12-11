@@ -1,0 +1,18 @@
+.ticket-id {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-transform: none;
+}
+.ticket-id-value {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: inherit;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-transform: none;
+  user-select: text;
+}
+.ticket-id > button { margin-inline-start: 8px; }
+.ticket-id > [role="status"] { font-family: inherit; }
+.ticket-id-copy-buffer { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; }

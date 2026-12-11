@@ -1,0 +1,19 @@
+.hw.ttv { min-width: 0; }
+.hw.ttv[hidden], .ttv [role="tabpanel"][hidden] { display: none; }
+.ttv .ttv-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--hw-line); flex-shrink: 0; }
+.ttv .ttv-header h2 { min-width: 0; overflow-wrap: anywhere; }
+.ttv .ttv-header > span { color: var(--hw-muted); font-size: 11px; }
+.ttv .ttv-tabs { display: flex; gap: 6px; padding: 8px 16px; border-bottom: 1px solid var(--hw-line); flex-shrink: 0; }
+.ttv .ttv-tabs [aria-selected="true"] { border-color: var(--hw-accent); background: var(--hw-hover); }
+.ttv .ttv-chat { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; background: var(--hw-soft); overflow: hidden; }
+.ttv .ttv-review-status { flex-shrink: 0; }
+.ttv .ttv-reviews { margin: 8px 16px 0; padding: 6px 12px; border: 1px solid var(--hw-line); border-radius: 8px; background: var(--hw-bg); flex-shrink: 0; min-width: 0; }
+.ttv .ttv-reviews summary { overflow-wrap: anywhere; font-weight: 600; }
+.ttv .ttv-reviews summary span { margin-left: 8px; font-size: 11px; color: var(--hw-muted); }
+.ttv .ttv-review-body { max-height: min(220px, 26dvh); overflow: auto; overscroll-behavior: contain; }
+.ttv .ttv-review-body section { padding: 8px 0; overflow-wrap: anywhere; }
+.ttv .ttv-review-body section + section { border-top: 1px solid var(--hw-line); }
+.ttv .ttv-review-body p { margin: 5px 0; }
+.ttv .ttv-review-text { white-space: pre-wrap; }
+.ttv .ttv-details { flex: 1; min-height: 0; overflow: hidden; }
+.hw.ttv .ttv-details > .hw-details { height: 100%; overflow: auto; border-left: 0; }
