@@ -80,7 +80,8 @@ async def test_worker_sweep_closes_timed_out_ticket(session_factory) -> None:
         assert conversation.mode.value == "CLOSED"
 
     texts = await _system_texts(session_factory, conversation_id)
-    assert any("время сессии ограничено" in t for t in texts)
+    # Owner (2026-12-08): the farewell text was reworded.
+    assert any("Из-за технических ограничений" in t for t in texts)
     assert any("таймаут" in t for t in texts)
 
     async with session_factory() as check:

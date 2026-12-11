@@ -78,6 +78,22 @@ class MessageRepository:
         )
         return list((await session.scalars(stmt)).all())
 
+    async def latest_page(
+        self,
+        session: AsyncSession,
+        conversation_id: uuid.UUID,
+        *,
+        limit: int = 100,
+        before_sequence: int | None = None,
+    ) -> tuple[list[Message], bool]:
+        stmt = select(Message).where(Message.conversation_id == conversation_id)
+        if before_sequence is not None:
+            stmt = stmt.where(Message.sequence_no < before_sequence)
+        rows = list((await session.scalars(
+            stmt.order_by(Message.sequence_no.desc()).limit(limit + 1)
+        )).all())
+        return list(reversed(rows[:limit])), len(rows) > limit
+
     async def unread_counts(
         self,
         session: AsyncSession,
@@ -95,9 +111,10 @@ class MessageRepository:
                 func.max(Message.sequence_no).label("seq"),
             )
             .where(
+                Message.conversation_id.in_(conversation_ids),
                 Message.author_type.in_(
                     [MessageAuthorType.OPERATOR, MessageAuthorType.AI]
-                )
+                ),
             )
             .group_by(Message.conversation_id)
             .subquery()

@@ -57,11 +57,68 @@ async def test_send_message_returns_answer_and_headers(anyio_backend: str) -> No
     gateway = client_with(handler)
     answer = await gateway.send_message(chat_id=7, query="Помогите", x_user_id="u-2")
     assert answer.answer == "**Готово**"
+    assert answer.services == ()  # missing field = nothing recognized
+    assert answer.buttons is False
     assert seen[0].url.path == "/api/v1/message/7"
     assert seen[0].headers["x-api-key"] == "key-123"
     assert seen[0].headers["x-user-id"] == "u-2"
     assert seen[0].headers["x-source"] == "support-hub"
     assert json.loads(seen[0].content) == {"query": "Помогите"}
+
+
+@pytest.mark.anyio
+async def test_send_message_parses_services_defensively(anyio_backend: str) -> None:
+    """v1.2 (2026-12): `services` rides on every message answer; malformed
+    items are dropped, duplicates collapse case-insensitively, order kept."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            201,
+            json={
+                "id": 0,
+                "answer": "Ответ",
+                "services": [
+                    "VDI",
+                    " vdi ",
+                    "",
+                    "   ",
+                    123,
+                    None,
+                    "Почтовый сервис",
+                    "VDI",
+                    "x" * 101,
+                ],
+            },
+        )
+
+    gateway = client_with(handler)
+    answer = await gateway.send_message(chat_id=7, query="q", x_user_id="u")
+    assert answer.services == ("VDI", "Почтовый сервис")
+
+
+@pytest.mark.anyio
+async def test_send_message_tolerates_non_list_services(anyio_backend: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(201, json={"id": 0, "answer": "Ответ", "services": "VDI"})
+
+    gateway = client_with(handler)
+    answer = await gateway.send_message(chat_id=7, query="q", x_user_id="u")
+    assert answer.services == ()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "raw,expected",
+    [(True, True), (False, False), (None, False), ("true", False), (1, False), ([], False)],
+)
+async def test_send_message_parses_buttons_defensively(
+    anyio_backend: str, raw: object, expected: bool
+) -> None:
+    gateway = client_with(
+        lambda request: httpx.Response(201, json={"answer": "Ответ", "buttons": raw})
+    )
+    answer = await gateway.send_message(chat_id=7, query="q", x_user_id="u")
+    assert answer.buttons is expected
 
 
 @pytest.mark.anyio

@@ -88,6 +88,49 @@ _OPERATOR_FILLERS = frozenset(
 _OPERATOR_REQUEST_MAX_WORDS = 6
 
 
+# Owner (2026-12-09): a short "yes / solved / helped" after the follow-up
+# question closes the dialog. A longer message, or any negation, is a new
+# problem and must reach the AI instead.
+_CONFIRM_YES = frozenset(
+    {
+        "да",
+        "даа",
+        "ага",
+        "угу",
+        "ок",
+        "окей",
+        "ok",
+        "okay",
+        "спасибо",
+        "благодарю",
+        "хорошо",
+        "отлично",
+        "супер",
+        "все",
+        "всё",
+    }
+)
+_CONFIRM_STEMS = ("реш", "помог", "исправ", "починил", "заработ")
+_CONFIRM_EXTRA = frozenset({"проблема", "вопрос", "уже", "теперь", "полностью"})
+_CONFIRM_MAX_WORDS = 6
+
+
+def problem_confirmed(text: str) -> bool:
+    """True when the message itself says the problem is solved."""
+    words = re.findall(r"[а-яёa-z0-9]+", text.lower())
+    if not words or len(words) > _CONFIRM_MAX_WORDS:
+        return False
+    if any(word in {"не", "нет", "неа", "никак"} or word.startswith("не") for word in words):
+        return False
+    confirmed = False
+    for word in words:
+        if word in _CONFIRM_YES or word.startswith(_CONFIRM_STEMS):
+            confirmed = True
+        elif word not in _CONFIRM_EXTRA:
+            return False
+    return confirmed
+
+
 def operator_requested(text: str) -> bool:
     """True when the message is itself a request for a human operator."""
     words = re.findall(r"[а-яёa-z]+", text.lower())

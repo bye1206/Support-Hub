@@ -62,6 +62,7 @@ class AiProcessingRun(UuidPkMixin, TimestampMixin, Base):
     )
     # Gateway chat id (per-conversation mapping, cached on first run; D-043).
     external_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    indicator_post_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # Our run correlation marker; the gateway's message id is always 0 (dummy).
     request_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     response_message_id: Mapped[uuid.UUID | None] = mapped_column(

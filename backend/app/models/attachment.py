@@ -9,7 +9,7 @@ uploads it from the composer and linked when the reply is actually sent.
 
 import uuid
 
-from sqlalchemy import BigInteger, ForeignKey, Index, String
+from sqlalchemy import BigInteger, ForeignKey, Index, Integer, String
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -21,6 +21,7 @@ class MessageAttachment(UuidPkMixin, TimestampMixin, Base):
     __table_args__ = (
         Index("ix_attachments_conversation", "conversation_id"),
         Index("ix_attachments_message", "message_id"),
+        Index("ix_attachments_message_position", "message_id", "position"),
     )
 
     conversation_id: Mapped[uuid.UUID] = mapped_column(
@@ -34,8 +35,8 @@ class MessageAttachment(UuidPkMixin, TimestampMixin, Base):
         UUID(as_uuid=True),
         ForeignKey("messages.id", ondelete="CASCADE"),
         nullable=True,
-        unique=True,
     )
+    position: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     file_name: Mapped[str] = mapped_column(String(255), nullable=False)
     mime_type: Mapped[str] = mapped_column(String(100), nullable=False, default="")
     size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)

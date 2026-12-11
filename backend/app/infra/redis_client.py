@@ -29,6 +29,13 @@ class RedisClient:
     async def delete_key(self, key: str) -> None:
         await self._client.delete(key)
 
+    async def eval(self, script: str, keys: list[str], args: list[str]) -> Any:
+        client: Any = self._client
+        return await client.eval(script, len(keys), *keys, *args)
+
+    def lock(self, name: str) -> Any:
+        return self._client.lock(name, timeout=300, blocking_timeout=10)
+
     def pubsub(self) -> Any:
         """Fresh pub/sub subscription for a WebSocket client (caller closes)."""
         return self._client.pubsub(ignore_subscribe_messages=True)

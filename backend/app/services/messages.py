@@ -16,10 +16,11 @@ Rules implemented here (services, not route handlers):
 """
 
 import uuid
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.exceptions import StateConflict, TransitionNotAllowed
@@ -30,15 +31,18 @@ from app.domain.state_machines import (
     next_ticket_status,
 )
 from app.infra.file_storage import LocalFileStorage
-from app.integrations.ai.triggers import operator_requested
+from app.integrations.ai.triggers import operator_requested, problem_confirmed
 from app.models import (
     AuditActorType,
     Conversation,
     ConversationSession,
     DialogMode,
+    DialogParticipant,
     Message,
     MessageAuthorType,
     MessageDeliveryState,
+    Operator,
+    OutboxEvent,
     Ticket,
     TicketHistoryKind,
     TicketStatus,
@@ -46,14 +50,21 @@ from app.models import (
 from app.repositories.attachments import AttachmentRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.messages import MessageRepository
+from app.repositories.participants import ParticipantRepository
 from app.repositories.tickets import TicketRepository
 from app.repositories.users import UserRepository
 from app.services._tx import unit_of_work
 from app.services.audit import AuditService
+from app.services.notifications import NotificationService, emit, emit_operator_alert
 from app.services.outbox import OutboxService
 from app.services.ratings import RatingService
 from app.services.sessions import SessionService
-from app.services.tickets import RoutingResult, TicketService
+from app.services.ticket_snapshots import TicketSnapshotService
+from app.services.tickets import (
+    RoutingResult,
+    TicketService,
+    routing_notifications,
+)
 
 
 @dataclass
@@ -79,6 +90,7 @@ class IngestResult:
     # ingress pings open workspaces so the chat lands in the queue NOW
     # (otherwise the queue only learns via the 15 s safety poll).
     instant_handoff: bool = False
+    workspace_events: list[OutboxEvent] = field(default_factory=list)
 
 
 class MessageService:
@@ -122,7 +134,7 @@ class MessageService:
         files: list[IncomingFile] | None = None,
     ) -> IngestResult:
         """Ingress flow for one user message from Tag (via the bot). Own transaction."""
-        async with unit_of_work(session):
+        async with unit_of_work(session), routing_notifications(session):
             if external_post_id is not None:
                 existing = await self._messages.get_by_external_post_id(
                     session, external_post_id
@@ -157,7 +169,9 @@ class MessageService:
                         session, last, int(text.strip())
                     )
                 else:
-                    reply = await ratings.capture_review_text(session, user.id, text)
+                    reply = await ratings.capture_review_text(
+                        session, user.id, text, ticket_id=last.id
+                    )
                 if reply is not None:
                     return IngestResult(
                         message=reply,
@@ -197,49 +211,66 @@ class MessageService:
                     message_id=message.id,
                     files=files,
                 )
+            greeting_event: OutboxEvent | None = None
             if routing.conversation_created:
-                # Owner flow (2026-11-13, clarified 2026-11-18): the FIRST
-                # message of a dialog gets only the greeting — the question
-                # itself is NOT sent to the AI yet, but the ticket already
-                # enters "Обработка ИИ" (AI_PROCESSING): the dialog belongs
-                # to the AI stage from the very start.
                 await self._apply_ticket_transition(session, routing)
                 greeting = await self._create_greeting(
                     session, routing.conversation.id, user
                 )
-                await self._register_outbound(session, greeting, routing.conversation.id)
-                await self._audit.log(
-                    session,
-                    actor_type=AuditActorType.USER,
-                    action="message.created",
-                    entity_type="message",
-                    entity_id=message.id,
-                    actor_id=user.id,
-                    details={
-                        "conversation_id": str(routing.conversation.id),
-                        "sequence_no": sequence,
-                        "greeting_stage": True,
-                    },
+                greeting_event = await self._register_outbound(
+                    session, greeting, routing.conversation.id
                 )
-                # Owner (2026-11-23): "оператор" as the very first message
-                # must not sit in the AI stage waiting for a roundtrip.
                 handoff_fired = await self._maybe_instant_handoff(
                     session, routing, message
                 )
-                return IngestResult(
-                    message=message,
-                    conversation=routing.conversation,
-                    ticket=routing.ticket,
-                    session=active_session,
-                    conversation_created=True,
-                    ticket_reopened=False,
-                    instant_handoff=handoff_fired,
+                if handoff_fired:
+                    await self._audit.log(
+                        session,
+                        actor_type=AuditActorType.USER,
+                        action="message.created",
+                        entity_type="message",
+                        entity_id=message.id,
+                        actor_id=user.id,
+                        details={
+                            "conversation_id": str(routing.conversation.id),
+                            "sequence_no": sequence,
+                            "greeting_stage": True,
+                            "instant_handoff": handoff_fired,
+                        },
+                    )
+                    return IngestResult(
+                        message=message,
+                        conversation=routing.conversation,
+                        ticket=routing.ticket,
+                        session=active_session,
+                        conversation_created=True,
+                        ticket_reopened=False,
+                        instant_handoff=handoff_fired,
+                    )
+            else:
+                await self._apply_ticket_transition(session, routing)
+
+            # Owner (2026-12-08, follow-up "15+10"): ANY user activity resets
+            # the silence timers (orchestrator doc §4.1a); they are re-armed
+            # when the AI answer is applied.
+            followup_asked = (
+                routing.conversation.mode == DialogMode.AI_ACTIVE
+                and routing.conversation.ai_followup_question_sent_at is not None
+            )
+            if (
+                routing.conversation.mode == DialogMode.AI_ACTIVE
+                and not routing.conversation_created
+            ):
+                await self._conversations.clear_followup(
+                    session, routing.conversation.id
                 )
-            await self._apply_ticket_transition(session, routing)
             # Owner (2026-11-23): an explicit operator request ("оператор",
             # "позовите человека"...) hands the dialog over IMMEDIATELY —
             # no gateway roundtrip (worst case there: 115 s RAG timeout).
-            handoff_fired = await self._maybe_instant_handoff(session, routing, message)
+            handoff_fired = (
+                False if routing.conversation_created
+                else await self._maybe_instant_handoff(session, routing, message)
+            )
             if handoff_fired:
                 await self._audit.log(
                     session,
@@ -263,7 +294,33 @@ class MessageService:
                     ticket_reopened=routing.ticket_reopened,
                     instant_handoff=True,
                 )
-            await self._outbox.register(
+            if followup_asked and not files and problem_confirmed(text):
+                ticket = await self._ticket_service.resolve_followup_confirmation(
+                    session, routing.ticket
+                )
+                await self._audit.log(
+                    session,
+                    actor_type=AuditActorType.USER,
+                    action="message.created",
+                    entity_type="message",
+                    entity_id=message.id,
+                    actor_id=user.id,
+                    details={
+                        "conversation_id": str(routing.conversation.id),
+                        "sequence_no": sequence,
+                        "followup_confirmed": True,
+                    },
+                )
+                return IngestResult(
+                    message=message,
+                    conversation=routing.conversation,
+                    ticket=ticket,
+                    session=active_session,
+                    conversation_created=False,
+                    ticket_reopened=False,
+                )
+            await self._emit_incoming_alerts(session, message)
+            incoming_event = await self._outbox.register(
                 session,
                 event_type="message.user_received",
                 aggregate_type="message",
@@ -272,8 +329,11 @@ class MessageService:
                 payload={
                     "message_id": str(message.id),
                     "conversation_id": str(routing.conversation.id),
+                    "alerts_emitted": True,
                 },
             )
+            if greeting_event is not None and incoming_event is not None:
+                incoming_event.created_at = greeting_event.created_at + timedelta(microseconds=1)
             await self._audit.log(
                 session,
                 actor_type=AuditActorType.USER,
@@ -293,6 +353,33 @@ class MessageService:
                 session=active_session,
                 conversation_created=routing.conversation_created,
                 ticket_reopened=routing.ticket_reopened,
+            )
+
+    async def _emit_incoming_alerts(self, session: AsyncSession, message: Message) -> None:
+        ticket = (await session.execute(
+            select(Ticket.id, Ticket.assignee_id)
+            .join(Conversation, Conversation.id == Ticket.conversation_id)
+            .where(
+                Ticket.conversation_id == message.conversation_id,
+                Ticket.assignee_id.is_not(None),
+                Conversation.mode.in_([DialogMode.HUMAN_ACTIVE, DialogMode.HUMAN_PENDING]),
+            )
+        )).one_or_none()
+        if ticket is None:
+            return
+        participants = select(DialogParticipant.operator_id).where(
+            DialogParticipant.conversation_id == message.conversation_id,
+            DialogParticipant.left_at.is_(None),
+        )
+        recipients = await session.scalars(select(Operator.id).where(
+            Operator.is_active.is_(True),
+            or_(Operator.id == ticket.assignee_id, Operator.id.in_(participants)),
+        ).order_by(Operator.id))
+        for operator_id in recipients:
+            await emit_operator_alert(
+                session, operator_id=operator_id,
+                alert_id=f"message:{message.id}:{operator_id}", kind="message.received",
+                ticket_id=ticket.id, conversation_id=message.conversation_id,
             )
 
     async def _maybe_instant_handoff(
@@ -332,11 +419,15 @@ class MessageService:
         *,
         conversation_id: uuid.UUID,
         text: str,
+        helped_buttons: bool = False,
+        indicator_post_id: str | None = None,
     ) -> IngestResult:
         """Same as add_ai_reply, but INSIDE the caller's transaction (used by
         the AI run service so the run outcome and the published message commit
         atomically). Raises TransitionNotAllowed if the dialog left AI mode."""
+        await self._sessions.lock_conversation(session, conversation_id)
         conversation = await self._require_conversation(session, conversation_id)
+        await session.refresh(conversation)
         if conversation.mode != DialogMode.AI_ACTIVE:
             # AI results are never published after Handoff (D-014).
             raise TransitionNotAllowed(
@@ -357,7 +448,10 @@ class MessageService:
         await self._transition_ticket(
             session, ticket, TicketTrigger.AI_REPLY
         )
-        await self._register_outbound(session, message, conversation_id)
+        await self._register_outbound(
+            session, message, conversation_id,
+            helped_buttons=helped_buttons, indicator_post_id=indicator_post_id,
+        )
         await self._audit.log(
             session,
             actor_type=AuditActorType.AI,
@@ -385,7 +479,9 @@ class MessageService:
         Own transaction.
         """
         async with unit_of_work(session):
-            ticket = await self._require_ticket(session, ticket_id)
+            ticket = await ParticipantRepository().lock_ticket(session, ticket_id)
+            if ticket is None:
+                raise ValueError(f"Ticket {ticket_id} not found")
             conversation = await self._require_conversation(
                 session, ticket.conversation_id
             )
@@ -415,6 +511,7 @@ class MessageService:
                 author_operator_id=operator_id,
                 reply_to_message_id=reply_to_message_id,
             )
+            message.created_at = datetime.now(UTC)
             # Owner request (2026-11-19): files uploaded from the composer
             # beforehand (message_id NULL) are linked to the sent reply.
             if attachment_ids:
@@ -424,20 +521,14 @@ class MessageService:
                     conversation_id=ticket.conversation_id,
                     message_id=message.id,
                 )
-            # The operator answered: the reply SLA clock stops; if a deadline
-            # was armed, the history gets a "met" row (durations modal).
-            deadline_was_armed = ticket.sla_deadline is not None
-            await self._ticket_repo.clear_sla(session, ticket.id)
-            if deadline_was_armed:
-                await self._ticket_repo.add_history(
-                    session,
-                    ticket_id=ticket.id,
-                    kind=TicketHistoryKind.SLA_MET,
-                )
+            await self._ticket_repo.clear_sla(
+                session, ticket.id, reply_at=message.created_at,
+            )
             # D-011: operator reply -> PENDING_USER (FSM: from any non-CLOSED).
             await self._transition_ticket(
                 session, ticket, TicketTrigger.OPERATOR_REPLY
             )
+            workspace_event = await self.register_message_created(session, message, ticket.id)
             await self._register_outbound(session, message, ticket.conversation_id)
             await self._audit.log(
                 session,
@@ -448,7 +539,107 @@ class MessageService:
                 actor_id=operator_id,
                 details={"conversation_id": str(ticket.conversation_id)},
             )
-            return self._result(message, conversation, ticket)
+            result = self._result(message, conversation, ticket)
+            if workspace_event is not None:
+                result.workspace_events.append(workspace_event)
+            return result
+
+    async def register_message_created(
+        self, session: AsyncSession, message: Message, ticket_id: uuid.UUID
+    ) -> OutboxEvent | None:
+        return await self._outbox.register(
+            session,
+            event_type="message.created",
+            aggregate_type="message",
+            aggregate_id=message.id,
+            idempotency_key=f"message.created:{message.id}",
+            payload={
+                "ticket_id": str(ticket_id),
+                "conversation_id": str(message.conversation_id),
+                "message_id": str(message.id),
+            },
+        )
+
+    async def leave_specialist(
+        self, session: AsyncSession, *, ticket_id: uuid.UUID, operator_id: uuid.UUID
+    ) -> list[OutboxEvent]:
+        workspace_events: list[OutboxEvent] = []
+        async with unit_of_work(session):
+            participants = ParticipantRepository()
+            ticket = await participants.lock_ticket(session, ticket_id)
+            if ticket is None:
+                raise ValueError("Ticket not found")
+            participant = await participants.active_for_update(
+                session, conversation_id=ticket.conversation_id, operator_id=operator_id
+            )
+            if participant is None:
+                raise ValueError("Вы не участник этого чата")
+            inviter_id = participant.invited_by_operator_id
+            generation = participant.joined_at.isoformat()
+            operator = await session.get(Operator, operator_id)
+            if operator is None:
+                raise ValueError("Operator not found")
+            name = operator.display_name or operator.email.split("@")[0]
+            await participants.leave(
+                session, conversation_id=ticket.conversation_id, operator_id=operator_id,
+            )
+            await self._audit.log(
+                session,
+                actor_type=AuditActorType.OPERATOR,
+                actor_id=operator_id,
+                action="specialist.left",
+                entity_type="conversation",
+                entity_id=ticket.conversation_id,
+                details={},
+            )
+            sequence = await self._conversations.allocate_sequence(session, ticket.conversation_id)
+            message = await self._messages.create(
+                session,
+                conversation_id=ticket.conversation_id,
+                sequence_no=sequence,
+                author_type=MessageAuthorType.SYSTEM,
+                text=f"{name} покинул(а) чат",
+                delivery_state=MessageDeliveryState.DELIVERED,
+            )
+            created_event = await self.register_message_created(session, message, ticket.id)
+            if created_event is not None:
+                workspace_events.append(created_event)
+            recipients = {inviter_id, ticket.assignee_id} - {None, operator_id}
+            for recipient in sorted(recipients, key=str):
+                left_event = await self._outbox.register(
+                    session,
+                    event_type="specialist.left",
+                    aggregate_type="conversation",
+                    aggregate_id=ticket.conversation_id,
+                    idempotency_key=(
+                        f"specialist.left:{participant.id}:{generation}:{recipient}"
+                    ),
+                    payload={
+                        "operator_id": str(recipient),
+                        "ticket_id": str(ticket.id),
+                        "conversation_id": str(ticket.conversation_id),
+                        "specialist_id": str(operator_id),
+                        "specialist_name": name,
+                        "message_id": str(message.id),
+                    },
+                )
+                if left_event is not None:
+                    workspace_events.append(left_event)
+            service = NotificationService()
+
+            async def send() -> None:
+                for recipient in sorted(recipients, key=str):
+                    if recipient is not None:
+                        await emit(
+                            session, recipient_id=recipient,
+                            source_key=f"specialist.left:{participant.id}:{generation}",
+                            kind="specialist.left", ticket_id=ticket.id, user_id=ticket.user_id,
+                            conversation_id=ticket.conversation_id, actor_id=operator_id,
+                            data={"specialist_name": name},
+                        )
+
+            await service.emit_all(session, send)
+        return workspace_events
 
     async def apply_ticket_trigger(
         self,
@@ -501,6 +692,9 @@ class MessageService:
         optimistic UPDATE, re-reads the fresh status and replays the FSM —
         its own target usually becomes a no-op that way.
         """
+        locked = await ParticipantRepository().lock_ticket(session, ticket.id)
+        if locked is None:
+            raise StateConflict(f"Ticket {ticket.id} not found")
         retries = 3
         for attempt in range(retries):
             target = TicketStatus(
@@ -509,6 +703,9 @@ class MessageService:
             if target == ticket.status:
                 return  # nothing to write (e.g. already AI_PROCESSING)
             try:
+                previous_status = str(ticket.status)
+                deadline = ticket.sla_deadline
+                terminal = target in (TicketStatus.RESOLVED, TicketStatus.CLOSED)
                 await self._ticket_repo.change_status(
                     session,
                     ticket.id,
@@ -517,14 +714,25 @@ class MessageService:
                 )
                 # Owner request (2026-11-19): every transition lands in the
                 # status history (the SLA modal renders durations from it).
-                await self._ticket_repo.add_history(
+                event = await self._ticket_repo.add_history(
                     session,
                     ticket_id=ticket.id,
                     kind=TicketHistoryKind.STATUS,
-                    from_status=str(ticket.status),
+                    from_status=previous_status,
                     to_status=str(target),
+                    sla_deadline=deadline if terminal else None,
+                    sla_outcome="stopped" if terminal and deadline is not None else None,
                 )
                 await session.refresh(ticket)
+                if terminal:
+                    await TicketSnapshotService().capture(
+                        session, ticket=ticket, event=event, trigger=trigger,
+                    )
+                    await self._ticket_repo.clear_sla(session, ticket.id, record=False)
+                    if previous_status not in (TicketStatus.RESOLVED, TicketStatus.CLOSED):
+                        await self._ticket_service.notify_pending_completed(
+                            session, ticket, event.id,
+                        )
                 return
             except StateConflict:
                 if attempt == retries - 1:
@@ -554,14 +762,15 @@ class MessageService:
             author_type=MessageAuthorType.SYSTEM,
             delivery_state=MessageDeliveryState.DELIVERED,
             text=(
-                f"{salutation} Вы обратились в чат технической поддержки "
-                "пользователей офисов. Напишите ваш вопрос."
+                f"{salutation}\nВы обратились в чат технической поддержки "
+                "пользователей офисов."
             ),
         )
 
     async def _register_outbound(
-        self, session: AsyncSession, message: Message, conversation_id: uuid.UUID
-    ) -> None:
+        self, session: AsyncSession, message: Message, conversation_id: uuid.UUID,
+        *, helped_buttons: bool = False, indicator_post_id: str | None = None,
+    ) -> OutboxEvent | None:
         # Owner request (2026-11-19): the webhook-mode bot receives the file
         # metadata plus a tokenized download URL; direct mode resolves the
         # files itself and ignores these extra keys.
@@ -569,7 +778,12 @@ class MessageService:
         payload: dict[str, Any] = {
             "message_id": str(message.id),
             "conversation_id": str(conversation_id),
+            "text": message.text,
         }
+        if helped_buttons:
+            payload["helped_buttons"] = True
+        if indicator_post_id:
+            payload["indicator_post_id"] = indicator_post_id
         if attachments:
             from app.config import get_settings
 
@@ -589,7 +803,7 @@ class MessageService:
                 }
                 for a in attachments
             ]
-        await self._outbox.register(
+        event = await self._outbox.register(
             session,
             event_type="message.outbound",
             aggregate_type="message",
@@ -597,6 +811,9 @@ class MessageService:
             idempotency_key=f"message:{message.id}",
             payload=payload,
         )
+        if event is not None and message.author_type == MessageAuthorType.OPERATOR:
+            event.created_at += timedelta(microseconds=1)
+        return event
 
     async def _store_attachments(
         self,
@@ -625,7 +842,10 @@ class MessageService:
                     ),
                     status_code=413,
                 )
-            key = await self._storage.save(file.content)
+            from app.services.file_cleanup import reserve_upload_key
+
+            key = await reserve_upload_key(session)
+            await self._storage.save(file.content, key=key)
             stored.append(
                 await self._attachments.create(
                     session,
@@ -637,9 +857,10 @@ class MessageService:
                     uploaded_by_operator_id=uploaded_by_operator_id,
                 )
             )
-        for attachment in stored:
+        for position, attachment in enumerate(stored):
             if message_id is not None:
                 attachment.message_id = message_id
+                attachment.position = position
         return stored
 
     async def add_operator_upload(

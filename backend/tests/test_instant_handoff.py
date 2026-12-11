@@ -3,9 +3,18 @@ no gateway roundtrip (its worst case is a 115 s RAG timeout)."""
 
 
 import pytest
+from sqlalchemy import select
 
 from app.integrations.ai.triggers import operator_requested
-from app.models import Conversation, DialogMode, TicketStatus
+from app.models import (
+    Conversation,
+    DialogMode,
+    Message,
+    MessageAuthorType,
+    OutboxEvent,
+    TicketStatus,
+)
+from app.services.ai_runs import HANDOFF_QUEUED_TEXT
 from tests.test_lifecycle import start_dialog
 
 
@@ -35,3 +44,16 @@ async def test_operator_request_skips_the_gateway(session_factory) -> None:
         conversation = await check.get(Conversation, result.conversation.id)
         assert conversation is not None
         assert conversation.mode == DialogMode.HUMAN_PENDING
+        note = (await check.scalars(select(Message).where(
+            Message.conversation_id == conversation.id,
+            Message.text == HANDOFF_QUEUED_TEXT,
+        ))).one()
+        assert note.author_type == MessageAuthorType.SYSTEM
+        event = (await check.scalars(select(OutboxEvent).where(
+            OutboxEvent.idempotency_key == f"ai.handoff_queued:{conversation.id}",
+        ))).one()
+        assert event.payload == {
+            "message_id": str(note.id),
+            "conversation_id": str(conversation.id),
+            "text": HANDOFF_QUEUED_TEXT,
+        }

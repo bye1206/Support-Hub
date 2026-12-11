@@ -357,6 +357,23 @@ async def test_presence_team_and_logout(
 
 
 @pytest.mark.anyio
+async def test_redis_outage_is_503_and_keeps_the_session(
+    client: TestClient, auth_deps
+) -> None:
+    auth_deps.ldap.users["ivanov"] = ("i.ivanov@corp.tander.ru", None, False)
+    data = _sign_in(client)
+    headers = {"Authorization": f"Bearer {data['session_token']}"}
+
+    async def broken_eval(script: str, keys: list[str], args: list[str]):
+        raise ConnectionError("redis down")
+
+    auth_deps.redis.eval = broken_eval  # type: ignore[method-assign]
+    response = client.get("/api/v1/operator/me", headers=headers)
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "SESSION_STORE_UNAVAILABLE"
+
+
+@pytest.mark.anyio
 async def test_session_revocation_blocks_access(
     client: TestClient, auth_deps
 ) -> None:
@@ -410,8 +427,8 @@ async def test_ldap_enabled_refuses_dev_token(
 ) -> None:
     """Fail-closed: with LDAP on, the shared dev token must not work."""
     auth_deps.ldap.users["ivanov"] = ("i.ivanov@corp.tander.ru", None, False)
-    monkeypatch.setenv("LDAP_ENABLED", "true")
-    get_settings.cache_clear()
+    settings = get_settings().model_copy(update={"ldap_enabled": True})
+    monkeypatch.setattr("app.auth.operators.get_settings", lambda: settings)
     try:
         dev = client.get(
             "/api/v1/operator/tickets",
@@ -429,7 +446,7 @@ async def test_ldap_enabled_refuses_dev_token(
         )
         assert ok.status_code == 200
     finally:
-        get_settings.cache_clear()
+        monkeypatch.undo()
 
 
 def test_break_glass_local_account(monkeypatch: pytest.MonkeyPatch) -> None:

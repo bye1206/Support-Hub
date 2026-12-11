@@ -3,10 +3,11 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import ConversationSession, SessionStatus
+from app.models import Conversation, ConversationSession, SessionStatus
 from app.repositories.conversations import SessionRepository
 
 # Confirmed rule D-007: a session lasts exactly 3 hours, never configurable.
@@ -16,6 +17,14 @@ SESSION_DURATION = timedelta(hours=3)
 class SessionService:
     def __init__(self, sessions: SessionRepository | None = None) -> None:
         self._sessions = sessions or SessionRepository()
+
+    async def lock_conversation(
+        self, session: AsyncSession, conversation_id: uuid.UUID
+    ) -> None:
+        await session.execute(
+            select(Conversation.id).where(Conversation.id == conversation_id)
+            .with_for_update(key_share=True)
+        )
 
     async def ensure_active(
         self, session: AsyncSession, conversation_id: uuid.UUID
@@ -27,6 +36,7 @@ class SessionService:
         The dialog must not be CLOSED; callers guarantee that (a message after
         CLOSED starts a new dialog, P-04).
         """
+        await self.lock_conversation(session, conversation_id)
         now = datetime.now(UTC)
         active = await self._sessions.get_active(session, conversation_id)
         if active is not None:
@@ -52,6 +62,7 @@ class SessionService:
     ) -> bool:
         """Owner rule (2026-11-17): a dialog with no unexpired ACTIVE session
         is timed out — routing must close its ticket and start a new one."""
+        await self.lock_conversation(session, conversation_id)
         active = await self._sessions.get_active(session, conversation_id)
         if active is None:
             return False
@@ -67,4 +78,5 @@ class SessionService:
 
     async def end_active(self, session: AsyncSession, conversation_id: uuid.UUID) -> None:
         """Mark the dialog's ACTIVE sessions ENDED (dialog closed, FSM-safe)."""
+        await self.lock_conversation(session, conversation_id)
         await self._sessions.end_active(session, conversation_id, at=datetime.now(UTC))

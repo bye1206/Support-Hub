@@ -15,8 +15,11 @@ Secrets: the bot token lives in .env (outside git) and is never logged.
 import asyncio
 import json
 import logging
+import re
+import uuid
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -32,6 +35,15 @@ USERS_PATH = "/api/v4/users/{user_id}"
 DEFAULT_TIMEOUT_SECONDS = 5.0
 # DM channel type in Mattermost (private group would be "G", channel "O").
 DM_CHANNEL_TYPE = "D"
+RATING_PROMPT_TEXT = "Нажмите на оценку или просто отправьте цифру от 1 до 5:"
+PROCESSING_TEXT = ":load: Готовлю ответ…"
+RATING_BUTTON_LABELS: dict[int, str] = {
+    5: "5 😊",
+    4: "4 😊 ",
+    3: "3 😐 ",
+    2: "2 😞 ",
+    1: "1 😞 ",
+}
 
 
 class TagDirectError(Exception):
@@ -59,11 +71,15 @@ class TagDirectSender:
         settings: Settings,
         session_factory: Any = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        *,
+        http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._settings = settings
         self._session_factory = session_factory
         self._fallback_engine: Any = None  # built once, disposed with the client
-        self._client = httpx.AsyncClient(
+        self._closed = False
+        self._owns_client = http_client is None
+        self._client = http_client if http_client is not None else httpx.AsyncClient(
             base_url=settings.mattermost_base_url.rstrip("/"),
             timeout=DEFAULT_TIMEOUT_SECONDS,
             headers={"Authorization": f"Bearer {settings.mattermost_bot_token}"},
@@ -110,8 +126,18 @@ class TagDirectSender:
                     raise TagDirectRejected(
                         f"Mattermost file upload answered HTTP {response.status_code}"
                     )
-                infos = response.json().get("file_infos") or []
-                file_ids.extend(str(info["id"]) for info in infos if info.get("id"))
+                try:
+                    infos = response.json()["file_infos"]
+                    file_id = infos[0]["id"]
+                    if len(infos) != 1 or not isinstance(file_id, str) or not file_id:
+                        raise ValueError
+                except (ValueError, KeyError, TypeError, IndexError) as exc:
+                    raise TagDirectError(
+                        "Mattermost file upload returned no unique file ID"
+                    ) from exc
+                if file_id in file_ids:
+                    raise TagDirectError("Mattermost file upload returned a duplicate file ID")
+                file_ids.append(file_id)
         try:
             body: dict[str, Any] = {
                 "channel_id": channel_id,
@@ -120,8 +146,12 @@ class TagDirectSender:
             }
             if file_ids:
                 body["file_ids"] = file_ids
+            if payload.get("helped_buttons") is True:
+                actions = self._helped_actions(str(payload["message_id"]))
+                if actions:
+                    body["props"]["attachments"] = [{"actions": actions}]
             # Owner request (2026-11-19): the closure note carries five
-            # interactive rating buttons (5..1); Mattermost calls the
+            # interactive rating buttons (1..5); Mattermost calls the
             # integration URL with the button context. Owner (2026-11-25):
             # the Tag team's recommended setup routes clicks through THEIR
             # working rating endpoint (public HTTPS, trusted cert — direct
@@ -139,11 +169,11 @@ class TagDirectSender:
                 ticket_id = str(payload.get("ticket_id", ""))
                 body["props"]["attachments"] = [
                     {
-                        "text": "Оцените, пожалуйста, работу поддержки:",
+                        "text": RATING_PROMPT_TEXT,
                         "actions": [
                             {
                                 "id": f"rate_{score}",
-                                "name": str(score),
+                                "name": RATING_BUTTON_LABELS[score],
                                 "type": "button",
                                 "integration": {
                                     "url": rating_url,
@@ -153,18 +183,134 @@ class TagDirectSender:
                                     },
                                 },
                             }
-                            for score in (5, 4, 3, 2, 1)
+                            for score in (1, 2, 3, 4, 5)
                         ],
                     }
                 ]
-            response = await self._client.post(POSTS_PATH, json=body)
-        except (httpx.TimeoutException, httpx.ConnectError) as exc:
+            indicator_post_id = payload.get("indicator_post_id")
+            if indicator_post_id:
+                body["id"] = indicator_post_id
+                response = await self._client.put(self._post_path(indicator_post_id), json=body)
+            else:
+                response = await self._client.post(POSTS_PATH, json=body)
+        except httpx.TransportError as exc:
             raise TagDirectUnknown(
                 f"Mattermost unreachable: {type(exc).__name__}"
             ) from exc
         if response.status_code // 100 != 2:
-            # Never log user text; status is enough for the outbox retry.
             raise TagDirectRejected(f"Mattermost answered HTTP {response.status_code}")
+        if (
+            payload.get("helped_buttons") is True
+            and self._helped_actions(str(payload["message_id"]))
+        ):
+            post_id = indicator_post_id
+            if not post_id:
+                try:
+                    post_id = response.json()["id"]
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise TagDirectError("Mattermost returned no helped offer post ID") from exc
+            if not isinstance(post_id, str) or not post_id:
+                raise TagDirectError("Mattermost returned no helped offer post ID")
+            try:
+                offer_id = uuid.UUID(str(payload["message_id"]))
+            except ValueError:
+                return
+            from app.services.helped_buttons import record_offer_post
+
+            async with self._get_session_factory()() as session:
+                await record_offer_post(session, message_id=offer_id, post_id=post_id)
+                await session.commit()
+
+    def _helped_actions(self, message_id: str) -> list[dict[str, Any]]:
+        base = self._settings.tag_helped_button_base_url or self._settings.app_base_url
+        try:
+            parsed = urlsplit(base)
+            if (
+                parsed.scheme.lower() != "https"
+                or not parsed.hostname
+                or parsed.username
+                or parsed.password
+                or parsed.query
+                or parsed.fragment
+                or any(char.isspace() or ord(char) < 32 for char in base)
+                or not self._settings.bot_webhook_token
+                or self._settings.bot_webhook_token == "CHANGE_ME_LOCAL_ONLY_BOT_TOKEN"
+                or not message_id
+            ):
+                return []
+        except ValueError:
+            return []
+        from app.services.helped_buttons import sign_helped_offer
+
+        signature = sign_helped_offer(message_id, self._settings.bot_webhook_token)
+        url = f"{base.rstrip('/')}/api/v1/integrations/tag/helped?signature={signature}"
+        return [
+            {
+                "id": f"helped_{choice}",
+                "name": label,
+                "type": "button",
+                "integration": {
+                    "url": url,
+                    "context": {"message_id": message_id, "choice": choice},
+                },
+            }
+            for choice, label in (("yes", "Да"), ("no", "Нет"))
+        ]
+
+    async def send_processing_indicator(
+        self, conversation_id: str, session_factory: Any = None
+    ) -> str:
+        channel_id = await self._resolve_conversation_channel(conversation_id, session_factory)
+        try:
+            response = await self._client.post(
+                POSTS_PATH, json={"channel_id": channel_id, "message": PROCESSING_TEXT}
+            )
+        except httpx.TransportError as exc:
+            raise TagDirectUnknown(f"Mattermost unreachable: {type(exc).__name__}") from exc
+        if response.status_code // 100 != 2:
+            raise TagDirectRejected(f"Mattermost answered HTTP {response.status_code}")
+        try:
+            post_id = response.json()["id"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise TagDirectError("Mattermost returned no post ID") from exc
+        if not isinstance(post_id, str) or not post_id:
+            raise TagDirectError("Mattermost returned no post ID")
+        return post_id
+
+    async def replace_processing_indicator(
+        self, post_id: str, text: str, helped_message_id: str | None = None
+    ) -> None:
+        path = self._post_path(post_id)
+        props: dict[str, Any] = {}
+        if helped_message_id:
+            actions = self._helped_actions(helped_message_id)
+            if actions:
+                props = {
+                    "support_hub_message_id": helped_message_id,
+                    "attachments": [{"actions": actions}],
+                }
+        try:
+            response = await self._client.put(
+                path, json={"id": post_id, "message": text, "props": props}
+            )
+        except httpx.TransportError as exc:
+            raise TagDirectUnknown(f"Mattermost unreachable: {type(exc).__name__}") from exc
+        if response.status_code // 100 != 2:
+            raise TagDirectRejected(f"Mattermost post edit answered HTTP {response.status_code}")
+
+    async def remove_processing_indicator(self, post_id: str) -> None:
+        try:
+            response = await self._client.delete(self._post_path(post_id))
+        except httpx.TransportError as exc:
+            raise TagDirectUnknown(f"Mattermost unreachable: {type(exc).__name__}") from exc
+        if response.status_code // 100 != 2:
+            raise TagDirectRejected(f"Mattermost post delete answered HTTP {response.status_code}")
+
+    @staticmethod
+    def _post_path(post_id: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", post_id):
+            raise TagDirectError("Invalid Mattermost post ID")
+        return f"{POSTS_PATH}/{post_id}"
 
     async def replace_post_card(self, post_id: str, text: str) -> None:
         """Owner (2026-11-25, ratings): after a rating click, replace the
@@ -181,14 +327,10 @@ class TagDirectSender:
                 f"Mattermost card edit answered HTTP {response.status_code}"
             )
 
-    async def _resolve(
-        self, payload: dict[str, Any]
-    ) -> tuple[str, str, list[tuple[str, str, str]]]:
-        """Returns (channel_id, text, attachments[(name, mime, storage_key)])."""
-        message_id = payload.get("message_id")
-        if not message_id:
-            raise TagDirectError("Outbox payload without message_id")
-        factory = self._session_factory
+    def _get_session_factory(self, session_factory: Any = None) -> Any:
+        if self._closed:
+            raise RuntimeError("Tag direct sender is closed")
+        factory = session_factory or self._session_factory
         if factory is None:
             # Perf (2026-11-17): build the fallback engine ONCE — a new engine
             # per message leaked asyncpg connections under load.
@@ -205,7 +347,32 @@ class TagDirectSender:
                     self._fallback_engine, expire_on_commit=False
                 )
             factory = self._session_factory
-        async with factory() as session:
+        return factory
+
+    async def _resolve_conversation_channel(
+        self, conversation_id: str, session_factory: Any = None
+    ) -> str:
+        if not conversation_id:
+            raise TagDirectError("Missing conversation ID")
+        async with self._get_session_factory(session_factory)() as session:
+            conversation = await session.get(Conversation, conversation_id)
+            if conversation is None or conversation.channel_id is None:
+                raise TagDirectError("Conversation has no external channel")
+            channel = await session.get(Channel, conversation.channel_id)
+            if channel is None or not channel.external_channel_id:
+                raise TagDirectError("Conversation has no external channel")
+            return channel.external_channel_id
+
+    async def _resolve(
+        self, payload: dict[str, Any]
+    ) -> tuple[str, str, list[tuple[str, str, str]]]:
+        """Returns (channel_id, text, attachments[(name, mime, storage_key)])."""
+        if self._closed:
+            raise RuntimeError("Tag direct sender is closed")
+        message_id = payload.get("message_id")
+        if not message_id:
+            raise TagDirectError("Outbox payload without message_id")
+        async with self._get_session_factory()() as session:
             message = await session.get(Message, message_id)
             if message is None:
                 raise TagDirectError(f"Message {message_id} disappeared")
@@ -228,7 +395,17 @@ class TagDirectSender:
             return channel_id, message.text, attachments
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        if self._closed:
+            return
+        self._closed = True
+        engine = self._fallback_engine
+        self._fallback_engine = None
+        try:
+            if self._owns_client:
+                await self._client.aclose()
+        finally:
+            if engine is not None:
+                await engine.dispose()
 
 
 def parse_posted_event(data: dict[str, Any], bot_user_id: str) -> dict[str, Any] | None:
@@ -237,6 +414,8 @@ def parse_posted_event(data: dict[str, Any], bot_user_id: str) -> dict[str, Any]
     Returns None for anything that is not a user message in the bot's DM
     (alerts channels, own posts, system posts) so the caller skips it.
     """
+    if not isinstance(data, dict):
+        return None
     raw_post = data.get("post")
     if not raw_post:
         return None
@@ -244,7 +423,10 @@ def parse_posted_event(data: dict[str, Any], bot_user_id: str) -> dict[str, Any]
         post = json.loads(raw_post) if isinstance(raw_post, str) else raw_post
     except (TypeError, json.JSONDecodeError):
         return None
-    if data.get("channel_type") != DM_CHANNEL_TYPE:
+    if not isinstance(post, dict) or data.get("channel_type") != DM_CHANNEL_TYPE:
+        return None
+    post_type = post.get("type", "")
+    if not isinstance(post_type, str) or post_type.startswith("system_"):
         return None
     user_id = post.get("user_id")
     if not user_id or user_id == bot_user_id:
@@ -290,6 +472,8 @@ class TagDirectListener:
         ingest: Any,
         me_user_id: str | None = None,
         ws_factory: Any = None,
+        *,
+        http_client: httpx.AsyncClient | None = None,
     ) -> None:
         """`ingest` is an async callable receiving the normalized fields dict;
         `ws_factory` is a test seam (async callable url+headers -> ws)."""
@@ -300,6 +484,17 @@ class TagDirectListener:
         self._ws_factory = ws_factory
         self._user_names: dict[str, dict[str, str]] = {}
         self._task: asyncio.Task[None] | None = None
+        self._client = http_client
+        self._owns_client = http_client is None
+
+    def _http_client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                base_url=self._settings.mattermost_base_url.rstrip("/"),
+                timeout=DEFAULT_TIMEOUT_SECONDS,
+                headers={"Authorization": f"Bearer {self._settings.mattermost_bot_token}"},
+            )
+        return self._client
 
     async def run(self) -> None:
         backoff = 2.0
@@ -346,24 +541,23 @@ class TagDirectListener:
             self._task = asyncio.create_task(self.run(), name="tag-direct-listener")
 
     async def stop(self) -> None:
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+        task = self._task
+        self._task = None
+        try:
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        finally:
+            if self._owns_client and self._client is not None:
+                client = self._client
+                self._client = None
+                await client.aclose()
 
     async def _fetch_me(self) -> str:
-        base = self._settings.mattermost_base_url.rstrip("/")
-        async with httpx.AsyncClient(
-            base_url=base,
-            timeout=DEFAULT_TIMEOUT_SECONDS,
-            headers={"Authorization": f"Bearer {self._settings.mattermost_bot_token}"},
-        ) as client:
-            response = await client.get("/api/v4/users/me")
-            response.raise_for_status()
-            return str(response.json()["id"])
+        return await fetch_bot_user_id(self._settings, http_client=self._http_client())
 
     async def _handle_frame(self, raw: str | bytes) -> None:
         try:
@@ -393,15 +587,12 @@ class TagDirectListener:
         for file_id in fields.get("file_ids") or []:
             meta = (fields.get("files_meta") or {}).get(file_id, {})
             try:
-                async with httpx.AsyncClient(
-                    base_url=self._settings.mattermost_base_url.rstrip("/"),
-                    timeout=30.0,
-                    headers={
-                        "Authorization": f"Bearer {self._settings.mattermost_bot_token}"
-                    },
-                ) as client:
-                    response = await client.get(f"{FILES_PATH}/{file_id}")
-                    response.raise_for_status()
+                # Owner diagnostic (2026-12-08): large videos failed with the
+                # previous 30 s cap — the attachment was silently skipped.
+                response = await self._http_client().get(
+                    f"{FILES_PATH}/{file_id}", timeout=120.0
+                )
+                response.raise_for_status()
             except httpx.HTTPError:
                 logger.warning(
                     "Tag direct: file %s of post %s could not be downloaded",
@@ -426,17 +617,9 @@ class TagDirectListener:
         if cached is not None:
             return cached
         try:
-            base = self._settings.mattermost_base_url.rstrip("/")
-            async with httpx.AsyncClient(
-                base_url=base,
-                timeout=DEFAULT_TIMEOUT_SECONDS,
-                headers={
-                    "Authorization": f"Bearer {self._settings.mattermost_bot_token}"
-                },
-            ) as client:
-                response = await client.get(USERS_PATH.format(user_id=user_id))
-                response.raise_for_status()
-                body = response.json()
+            response = await self._http_client().get(USERS_PATH.format(user_id=user_id))
+            response.raise_for_status()
+            body = response.json()
             first = (body.get("first_name") or "").strip()
             last = (body.get("last_name") or "").strip()
             full = f"{first} {last}".strip()
@@ -493,8 +676,14 @@ async def ingest_direct_message(session_factory: Any, fields: dict[str, Any]) ->
         )
 
 
-async def fetch_bot_user_id(settings: Settings) -> str:
+async def fetch_bot_user_id(
+    settings: Settings, *, http_client: httpx.AsyncClient | None = None
+) -> str:
     """Resolve the bot account id via GET /api/v4/users/me."""
+    if http_client is not None:
+        response = await http_client.get("/api/v4/users/me")
+        response.raise_for_status()
+        return str(response.json()["id"])
     async with httpx.AsyncClient(
         base_url=settings.mattermost_base_url.rstrip("/"),
         timeout=DEFAULT_TIMEOUT_SECONDS,

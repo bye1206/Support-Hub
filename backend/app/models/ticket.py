@@ -11,6 +11,7 @@ from sqlalchemy import (
     Enum,
     ForeignKey,
     ForeignKeyConstraint,
+    Index,
     String,
     UniqueConstraint,
     text,
@@ -46,6 +47,10 @@ class Ticket(UuidPkMixin, TimestampMixin, Base):
             name="fk_ticket_conversation_user",
         ),
         CheckConstraint("state_version > 0", name="ck_ticket_state_version"),
+        Index(
+            "ix_tickets_assignee_assigned_at", "assignee_id", "assigned_at",
+            postgresql_where=text("assignee_id IS NOT NULL"),
+        ),
     )
 
     conversation_id: Mapped[uuid.UUID] = mapped_column(
@@ -68,6 +73,9 @@ class Ticket(UuidPkMixin, TimestampMixin, Base):
         UUID(as_uuid=True),
         ForeignKey("operators.id", ondelete="RESTRICT"),
         nullable=True,
+    )
+    assigned_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
     # Deferred assignment (owner): when the target operator is at capacity the
     # ticket is queued here and lands on them as soon as a slot frees up.

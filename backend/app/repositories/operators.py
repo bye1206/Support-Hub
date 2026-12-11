@@ -57,8 +57,8 @@ class OperatorRepository:
         return list((await session.scalars(stmt)).all())
 
     async def least_loaded_active(self, session: AsyncSession) -> Operator | None:
-        """Active operator with the fewest non-closed assigned tickets
-        (D-031 auto-assignment); oldest profile wins ties (deterministic).
+        """Active operator with the fewest non-closed assigned tickets.
+        Equal load is broken by login (email, case-insensitive), then id.
         Operators who reached their max_active_tickets limit are skipped."""
         load = (
             select(Ticket.assignee_id.label("assignee_id"), func.count().label("load"))
@@ -77,10 +77,43 @@ class OperatorRepository:
                 Operator.presence_status == PresenceStatus.ACTIVE,
                 func.coalesce(load.c.load, 0) < Operator.max_active_tickets,
             )
-            .order_by(func.coalesce(load.c.load, 0), Operator.created_at, Operator.id)
+            .order_by(
+                func.coalesce(load.c.load, 0), func.lower(Operator.email), Operator.id
+            )
             .limit(1)
         )
         return (await session.scalars(stmt)).first()
+
+    async def lock(
+        self, session: AsyncSession, operator_id: uuid.UUID
+    ) -> Operator | None:
+        return await session.scalar(
+            select(Operator)
+            .where(Operator.id == operator_id)
+            .with_for_update(nowait=True, key_share=True)
+            .execution_options(populate_existing=True)
+        )
+
+    async def active_loads(self, session: AsyncSession) -> list[tuple[Operator, int]]:
+        load = (
+            select(Ticket.assignee_id, func.count().label("load"))
+            .where(
+                Ticket.assignee_id.is_not(None),
+                Ticket.status.not_in((TicketStatus.RESOLVED, TicketStatus.CLOSED)),
+            )
+            .group_by(Ticket.assignee_id)
+            .subquery()
+        )
+        rows = await session.execute(
+            select(Operator, func.coalesce(load.c.load, 0))
+            .outerjoin(load, load.c.assignee_id == Operator.id)
+            .where(
+                Operator.is_active.is_(True),
+                Operator.presence_status == PresenceStatus.ACTIVE,
+            )
+            .execution_options(populate_existing=True)
+        )
+        return [(operator, int(count)) for operator, count in rows]
 
     async def set_presence(
         self,

@@ -59,8 +59,15 @@ async def test_outbound_event_dispatched_to_bot_and_processed(session_factory) -
     assert delivered == [{"message_id": "m-1", "conversation_id": "c-1", "text": "Привет"}]
 
     async with session_factory() as check:
-        row = (await check.scalars(select(OutboxEvent))).one()
+        row = (await check.scalars(select(OutboxEvent).where(
+            OutboxEvent.event_type == "message.outbound",
+        ))).one()
         assert row.status == OutboxStatus.PROCESSED
+        assert await check.scalar(select(func.count()).select_from(OutboxEvent).where(
+            OutboxEvent.event_type == "notification.delivery_resolved",
+        )) == 0
+        assert await OutboxService(handler=handler).process_batch(check) == 0
+    assert len(delivered) == 1
 
 
 @pytest.mark.anyio

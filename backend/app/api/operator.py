@@ -7,19 +7,21 @@ only. Every endpoint resolves the active Operator and audits actions via the
 services (actor=OPERATOR). No business logic here (AGENTS.md §6).
 """
 
+import asyncio
 import json
+import logging
 import uuid
 from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import and_, desc, func, or_, select
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.operators import require_operator
 from app.config import get_settings
+from app.domain.exceptions import StateConflict, TransitionNotAllowed
 from app.errors import ApiError
 from app.infra.file_storage import FileStorageError, LocalFileStorage
 from app.integrations.ad_directory import AdUnavailableError
@@ -34,11 +36,14 @@ from app.models import (
     MessageAttachment,
     Operator,
     OperatorRole,
+    OutboxEvent,
     SessionStatus,
     Tag,
     Ticket,
+    TicketHistoryKind,
     TicketRating,
     TicketStatus,
+    TicketStatusHistory,
     User,
 )
 from app.repositories.attachments import AttachmentRepository
@@ -50,9 +55,11 @@ from app.repositories.participants import ParticipantRepository
 from app.repositories.ratings import TicketRatingRepository
 from app.repositories.tags import TagRepository
 from app.repositories.tickets import TicketRepository
+from app.repositories.user_interaction_ratings import UserInteractionRatingRepository
 from app.repositories.users import UserRepository
 from app.services.ad_info import AdInfoService
 from app.services.export import build_tickets_xlsx
+from app.services.history_read import history_detail
 from app.services.messages import MessageService
 from app.services.notes import NoteService
 from app.services.tickets import TicketService
@@ -174,6 +181,8 @@ async def get_sla_history(
                 "from_status": event.from_status,
                 "to_status": event.to_status,
                 "changed_at": event.changed_at.isoformat(),
+                "sla_deadline": event.sla_deadline.isoformat() if event.sla_deadline else None,
+                "sla_outcome": event.sla_outcome,
             }
             for event in events
         ],
@@ -202,6 +211,9 @@ def _message_view(
         "message_id": str(message.id),
         "sequence_no": message.sequence_no,
         "author_type": str(message.author_type),
+        "author_operator_id": (
+            str(message.author_operator_id) if message.author_operator_id else None
+        ),
         # Owner (2026-11-19): the history shows WHO wrote the message (the
         # operator's name / the user's name), not just the role.
         "author_name": author_name,
@@ -230,11 +242,36 @@ def _map_value_error(exc: ValueError) -> ApiError:
 async def _notify_workspace(request: Request) -> None:
     """Nudge open workspaces to resync (best effort; never fails a request)."""
     try:
-        await request.app.state.deps.redis.publish_event(
-            json.dumps({"type": "tickets.changed"})
+        await asyncio.wait_for(
+            request.app.state.deps.redis.publish_event(json.dumps({"type": "tickets.changed"})),
+            timeout=1.0,
         )
-    except Exception:  # noqa: BLE001 - redis trouble must not break the API
+    except TimeoutError:
+        logging.getLogger(__name__).warning("Workspace notification timed out")
+    except Exception:
+        logging.getLogger(__name__).warning("Workspace notification failed")
+
+
+async def _publish_workspace_events(request: Request, events: list[OutboxEvent]) -> None:
+    if not events:
+        return
+    try:
+        results = await asyncio.wait_for(
+            asyncio.gather(*(
+                request.app.state.deps.redis.publish_event(json.dumps({
+                    "type": event.event_type,
+                    "payload": event.payload,
+                    "event_id": str(event.id),
+                }))
+                for event in events
+            ), return_exceptions=True),
+            timeout=1.0,
+        )
+        if not any(isinstance(result, BaseException) for result in results):
+            return
+    except Exception:
         pass
+    logging.getLogger(__name__).warning("Workspace fast publish failed; outbox will retry")
 
 
 async def _user_name_map(
@@ -284,11 +321,60 @@ async def _user_login_map(
     return {uid: str(login) for uid, login in logins.items()}
 
 
+@router.get("/queue")
+async def list_queue(
+    request: Request,
+    operator: Annotated[Operator, Depends(require_operator)],
+    tab: str = Query(default="mine", pattern="^(mine|queue)$"),
+    group: str = Query(default="all", pattern="^(all|working|waiting|invited|unassigned|ai)$"),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    async with request.app.state.deps.db.session_factory() as session:
+        await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        try:
+            tickets, counts, has_more = await TicketRepository().queue_page(
+                session, operator_id=operator.id, tab=tab, group=group, limit=limit, offset=offset
+            )
+        except ValueError as exc:
+            raise ApiError(
+                code="VALIDATION_ERROR", message=str(exc), status_code=422
+            ) from exc
+        tag_map = await TagRepository().map_for_tickets(session, [t.id for t in tickets])
+        names = await _user_name_map(session, [t.user_id for t in tickets])
+        unread = await TicketRepository().queue_unread_counts(
+            session, [t.conversation_id for t in tickets]
+        )
+        participants = await ParticipantRepository().active_operators(
+            session, [t.conversation_id for t in tickets]
+        )
+        return {
+            "tickets": [
+                _ticket_view(
+                    t, tags=tag_map.get(t.id, []), user_name=names.get(t.user_id),
+                    unread_from_user=unread.get(t.conversation_id, 0),
+                    is_specialist=operator.id in {
+                        op.id for op in participants.get(t.conversation_id, [])
+                    },
+                ) for t in tickets
+            ],
+            "counts": counts,
+            "tab": tab,
+            "group": group,
+            "limit": limit,
+            "offset": offset,
+            "has_more": has_more,
+            "next_offset": offset + len(tickets) if has_more else None,
+        }
+
+
 @router.get("/tickets")
 async def list_tickets(
     request: Request,
     operator: Annotated[Operator, Depends(require_operator)],
     status: TicketStatus | None = None,
+    user_id: uuid.UUID | None = None,
+    exclude_ticket_id: uuid.UUID | None = None,
     assignee: str | None = Query(default=None, description="operator id, 'me' or 'unassigned'"),
     category: str | None = Query(default=None, description="category id"),
     tag: str | None = Query(default=None, description="tag name, case-insensitive"),
@@ -341,11 +427,15 @@ async def list_tickets(
             created_from=created_from,
             created_to=created_to,
             user_query=user,
+            user_id=user_id,
+            exclude_ticket_id=exclude_ticket_id,
             ticket_query=q,
             text_query=text,
-            limit=limit,
+            limit=limit + 1,
             offset=offset,
         )
+        has_more = len(tickets) > limit
+        tickets = tickets[:limit]
         tag_map = await TagRepository().map_for_tickets(
             session, [t.id for t in tickets]
         )
@@ -399,6 +489,7 @@ async def list_tickets(
         ],
         "limit": limit,
         "offset": offset,
+        "has_more": has_more,
     }
 
 
@@ -407,6 +498,8 @@ async def export_tickets_xlsx(
     request: Request,
     operator: Annotated[Operator, Depends(require_operator)],
     status: TicketStatus | None = None,
+    user_id: uuid.UUID | None = None,
+    exclude_ticket_id: uuid.UUID | None = None,
     assignee: str | None = Query(default=None, description="operator id, 'me' or 'unassigned'"),
     created_from: Annotated[datetime | None, Query(description="ISO date/time from")] = None,
     created_to: Annotated[datetime | None, Query(description="ISO date/time to")] = None,
@@ -448,6 +541,8 @@ async def export_tickets_xlsx(
             created_from=created_from,
             created_to=created_to,
             user_query=user,
+            user_id=user_id,
+            exclude_ticket_id=exclude_ticket_id,
             ticket_query=q,
             text_query=text,
             limit=limit,
@@ -459,46 +554,96 @@ async def export_tickets_xlsx(
     )
 
 
+async def _history_message_page(
+    session: AsyncSession,
+    conversation_id: uuid.UUID,
+    *,
+    limit: int,
+    before_sequence: int | None = None,
+) -> dict[str, Any]:
+    messages, has_more = await MessageRepository().latest_page(
+        session, conversation_id, limit=limit, before_sequence=before_sequence
+    )
+    attachments_by_message: dict[uuid.UUID, list[MessageAttachment]] = {}
+    if messages:
+        attachments = await session.scalars(
+            select(MessageAttachment)
+            .where(MessageAttachment.message_id.in_([m.id for m in messages]))
+            .order_by(MessageAttachment.position, MessageAttachment.id)
+        )
+        for attachment in attachments:
+            if attachment.message_id is not None:
+                attachments_by_message.setdefault(attachment.message_id, []).append(attachment)
+    operator_ids = {m.author_operator_id for m in messages if m.author_operator_id}
+    user_ids = [m.author_user_id for m in messages if m.author_user_id]
+    name_by_operator = {
+        op.id: op.display_name or op.email.split("@")[0]
+        for op in await session.scalars(select(Operator).where(Operator.id.in_(operator_ids)))
+    } if operator_ids else {}
+    name_by_user = await _user_name_map(session, user_ids)
+    return {
+        "messages": [
+            _message_view(
+                m, attachments_by_message.get(m.id),
+                name_by_operator.get(m.author_operator_id)
+                if m.author_operator_id else name_by_user.get(m.author_user_id)
+                if m.author_user_id else None,
+            )
+            for m in messages
+        ],
+        "message_page": {
+            "has_more": has_more,
+            "before_sequence": messages[0].sequence_no if messages and has_more else None,
+            "limit": limit,
+        },
+    }
+
+
+@router.get("/tickets/{ticket_id}/messages")
+async def get_ticket_messages(
+    ticket_id: uuid.UUID,
+    operator: Annotated[Operator, Depends(require_operator)],
+    request: Request,
+    limit: int = Query(default=100, ge=1, le=200),
+    before_sequence: int | None = Query(default=None, ge=1),
+) -> dict[str, Any]:
+    async with request.app.state.deps.db.session_factory() as session:
+        ticket = await TicketRepository().get(session, ticket_id)
+        if ticket is None:
+            raise ApiError(code="NOT_FOUND", message="Ticket not found", status_code=404)
+        return await _history_message_page(
+            session, ticket.conversation_id, limit=limit, before_sequence=before_sequence
+        )
+
+
 @router.get("/tickets/{ticket_id}")
 async def get_ticket(
     ticket_id: uuid.UUID,
     operator: Annotated[Operator, Depends(require_operator)],
     request: Request,
+    include_messages: bool = True,
+    message_limit: int = Query(default=100, ge=1, le=200),
 ) -> dict[str, Any]:
-    """Ticket card: ticket + FULL message history (D-015, docs/06 §3)."""
+
     deps = request.app.state.deps
     async with deps.db.session_factory() as session:
         ticket = await TicketRepository().get(session, ticket_id)
         if ticket is None:
             raise ApiError(code="NOT_FOUND", message="Ticket not found", status_code=404)
-        messages = await MessageRepository().list_for_conversation(
-            session, ticket.conversation_id
-        )
-        attachments = await AttachmentRepository().for_conversation(
-            session, ticket.conversation_id
-        )
-        attachments_by_message: dict[Any, list[MessageAttachment]] = {}
-        for attachment in attachments:
-            if attachment.message_id is not None:
-                attachments_by_message.setdefault(attachment.message_id, []).append(
-                    attachment
-                )
-        # Owner (2026-11-19): resolve message authors to display names —
-        # the history shows the operator's / the user's real name.
-        operator_ids = {m.author_operator_id for m in messages if m.author_operator_id}
-        user_ids = {m.author_user_id for m in messages if m.author_user_id}
-        name_by_operator: dict[Any, str] = {}
-        name_by_user: dict[Any, str] = {}
-        if operator_ids:
-            rows = await session.scalars(
-                select(Operator).where(Operator.id.in_(operator_ids))
+        message_data = await _history_message_page(
+            session, ticket.conversation_id, limit=message_limit
+        ) if include_messages else {}
+        completion_rows = await session.execute(
+            select(TicketStatusHistory.to_status, func.max(TicketStatusHistory.changed_at))
+            .where(
+                TicketStatusHistory.ticket_id == ticket_id,
+                TicketStatusHistory.kind == TicketHistoryKind.STATUS,
+                TicketStatusHistory.to_status.in_(["RESOLVED", "CLOSED"]),
             )
-            for op in rows:
-                name_by_operator[op.id] = op.display_name or op.email.split("@")[0]
-        if user_ids:
-            rows = await session.scalars(select(User).where(User.id.in_(user_ids)))
-            for user in rows:
-                name_by_user[user.id] = user.display_name or "Пользователь"
+            .group_by(TicketStatusHistory.to_status)
+        )
+        completion = dict(completion_rows.all())
+        user_logins = await _user_login_map(session, [ticket.user_id])
         tags = await TicketService().list_tags(session, ticket_id)
         active_session = await session.scalar(
             select(ConversationSession)
@@ -526,10 +671,12 @@ async def get_ticket(
             session, [ticket.conversation_id]
         )
         conv_participants = participant_ops.get(ticket.conversation_id, [])
-        user_rating = await session.scalar(
-            select(TicketRating.score).where(TicketRating.ticket_id == ticket.id)
+        rating = await session.scalar(
+            select(TicketRating).where(TicketRating.ticket_id == ticket.id)
         )
+        historical = await history_detail(session, ticket)
     return {
+        **historical,
         **_ticket_view(
             ticket,
             tags=tags,
@@ -540,8 +687,19 @@ async def get_ticket(
                 for operator in conv_participants
             ],
             is_specialist=operator.id in {op.id for op in conv_participants},
-            user_rating=user_rating,
+            user_rating=rating.score if rating else None,
+            user_login=user_logins.get(ticket.user_id),
         ),
+        "closed_at": completion["CLOSED"].isoformat() if "CLOSED" in completion else None,
+        "resolved_at": completion["RESOLVED"].isoformat() if "RESOLVED" in completion else None,
+        "rating": {
+            "score": rating.score,
+            "review": rating.review_text,
+            "target": rating.target,
+            "attributed_operator_id": str(rating.operator_id) if rating.operator_id else None,
+            "created_at": rating.created_at.isoformat(),
+            "reviewed_at": rating.reviewed_at.isoformat() if rating.reviewed_at else None,
+        } if rating else None,
         "assignee_email": assignee_email,
         "user_ad": {
             "full_name": user_ad.get("full_name"),
@@ -549,18 +707,7 @@ async def get_ticket(
             "email": user_ad.get("email"),
             "manager": user_ad.get("manager"),
         },
-        "messages": [
-            _message_view(
-                m,
-                attachments_by_message.get(m.id),
-                (
-                    name_by_operator.get(m.author_operator_id)
-                    if m.author_operator_id
-                    else name_by_user.get(m.author_user_id)
-                ),
-            )
-            for m in messages
-        ],
+        **message_data,
         "session": (
             {
                 "started_at": active_session.started_at.isoformat(),
@@ -579,14 +726,24 @@ class ReplyIn(BaseModel):
     attachment_ids: list[uuid.UUID] = Field(default_factory=list)
 
 
-def _content_disposition(file_name: str) -> str:
+INLINE_PREVIEW_PREFIXES = ("image/", "video/", "audio/")
+
+
+def _content_disposition(file_name: str, mime_type: str = "") -> str:
     """RFC 5987: file names are user text and may be non-ASCII (Cyrillic) —
-    a raw header would fail latin-1 encoding and break the download."""
+    a raw header would fail latin-1 encoding and break the download.
+
+    Owner request (2026-12-08): media (image/video/audio) and PDF open
+    inline in the browser; everything else keeps the forced download."""
     from urllib.parse import quote
 
+    inline = mime_type == "application/pdf" or mime_type.startswith(
+        INLINE_PREVIEW_PREFIXES
+    )
+    disposition = "inline" if inline else "attachment"
     ascii_fallback = file_name.encode("ascii", "ignore").decode() or "file"
     return (
-        f"attachment; filename=\"{ascii_fallback}\"; "
+        f"{disposition}; filename=\"{ascii_fallback}\"; "
         f"filename*=UTF-8''{quote(file_name)}"
     )
 
@@ -657,7 +814,7 @@ async def download_attachment(
     return Response(
         content=content,
         media_type=mime or "application/octet-stream",
-        headers={"Content-Disposition": _content_disposition(file_name)},
+        headers={"Content-Disposition": _content_disposition(file_name, mime)},
     )
 
 
@@ -679,7 +836,8 @@ async def invite_specialist(
     """
     deps = request.app.state.deps
     async with deps.db.session_factory() as session, session.begin():
-        ticket = await TicketRepository().get(session, ticket_id)
+        participants = ParticipantRepository()
+        ticket = await participants.lock_ticket(session, ticket_id)
         if ticket is None:
             raise ApiError(code="NOT_FOUND", message="Ticket not found", status_code=404)
         allowed = (
@@ -708,8 +866,13 @@ async def invite_specialist(
                 message="Сотрудник уже ведёт этот чат",
                 status_code=409,
             )
-        await ParticipantRepository().invite(
+        if await participants.is_active_participant(
             session, conversation_id=ticket.conversation_id, operator_id=invitee.id
+        ):
+            return {"ticket_id": str(ticket_id), "specialist_id": str(invitee.id)}
+        participant = await participants.invite(
+            session, conversation_id=ticket.conversation_id, operator_id=invitee.id,
+            invited_by_operator_id=operator.id,
         )
         session.add(
             AuditLog(
@@ -720,6 +883,15 @@ async def invite_specialist(
                 entity_id=ticket.conversation_id,
                 details={"specialist": invitee.email},
             )
+        )
+        from app.services.notifications import emit
+
+        await emit(
+            session, recipient_id=invitee.id,
+            source_key=f"specialist.invited:{participant.id}:{participant.joined_at.isoformat()}",
+            kind="specialist.invited", ticket_id=ticket.id, user_id=ticket.user_id,
+            conversation_id=ticket.conversation_id, actor_id=operator.id,
+            data={"actor_name": operator.display_name or operator.email.split("@")[0]},
         )
     await _notify_workspace(request)
     # Owner (2026-11-25): the invitee gets a personal nudge — a toast on
@@ -752,35 +924,20 @@ async def leave_as_specialist(
     """Owner (2026-11-23, plan item 7): a specialist leaves the dialog —
     silently, without notifying the user."""
     deps = request.app.state.deps
-    async with deps.db.session_factory() as session, session.begin():
-        ticket = await TicketRepository().get(session, ticket_id)
-        if ticket is None:
-            raise ApiError(code="NOT_FOUND", message="Ticket not found", status_code=404)
-        left = await ParticipantRepository().leave(
-            session, conversation_id=ticket.conversation_id, operator_id=operator.id
-        )
-        if not left:
-            raise ApiError(
-                code="STATE_CONFLICT",
-                message="Вы не участник этого чата",
-                status_code=409,
+    async with deps.db.session_factory() as session:
+        try:
+            workspace_events = await MessageService().leave_specialist(
+                session, ticket_id=ticket_id, operator_id=operator.id
             )
-        session.add(
-            AuditLog(
-                actor_type=AuditActorType.OPERATOR,
-                actor_id=operator.id,
-                action="specialist.left",
-                entity_type="conversation",
-                entity_id=ticket.conversation_id,
-                details={},
-            )
-        )
-    await _notify_workspace(request)
+        except ValueError as exc:
+            raise _map_value_error(exc) from exc
+    await _publish_workspace_events(request, workspace_events)
     return {"ticket_id": str(ticket_id), "left": True}
 
 
 @router.post("/tickets/{ticket_id}/replies")
-async def reply_to_ticket(    ticket_id: uuid.UUID,
+async def reply_to_ticket(
+    ticket_id: uuid.UUID,
     payload: ReplyIn,
     operator: Annotated[Operator, Depends(require_operator)],
     request: Request,
@@ -804,11 +961,41 @@ async def reply_to_ticket(    ticket_id: uuid.UUID,
             )
         except ValueError as exc:
             raise _map_value_error(exc) from exc
+        attachments = await AttachmentRepository().for_message(session, result.message.id)
+        author = (
+            await session.get(Operator, result.message.author_operator_id)
+            if result.message.author_operator_id else None
+        )
+        message = _message_view(
+            result.message, attachments,
+            (author.display_name or author.email.split("@")[0]) if author else None,
+        )
+    await _publish_workspace_events(request, result.workspace_events)
     return {
         "message_id": str(result.message.id),
         "ticket_id": str(result.ticket.id),
         "status": str(result.ticket.status),
+        "message": message,
     }
+
+
+class InteractionRatingIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    score: int = Field(strict=True, ge=1, le=5)
+    comment: str | None = Field(default=None, max_length=10000, strict=True)
+
+    @field_validator("comment")
+    @classmethod
+    def normalize_comment(cls, value: str | None) -> str | None:
+        return value.strip() or None if value is not None else None
+
+
+class ResolveIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    interaction_rating: InteractionRatingIn | None = None
+    category_id: uuid.UUID | None = None
 
 
 @router.post("/tickets/{ticket_id}/resolve")
@@ -816,17 +1003,56 @@ async def resolve_ticket(
     ticket_id: uuid.UUID,
     operator: Annotated[Operator, Depends(require_operator)],
     request: Request,
+    payload: ResolveIn | None = None,
 ) -> dict[str, Any]:
+    if payload is None and await request.body():
+        raise ApiError(code="VALIDATION_ERROR", message="Resolve body must be an object",
+                       status_code=422)
     deps = request.app.state.deps
+    supplied = payload.interaction_rating if payload is not None else None
     async with deps.db.session_factory() as session:
         try:
-            ticket = await TicketService().resolve(
-                session, ticket_id, actor_id=operator.id
+            ticket, rating, already_resolved = (
+                await TicketService().resolve_with_interaction_rating(
+                    session, ticket_id, actor_id=operator.id,
+                    score=supplied.score if supplied else None,
+                    comment=supplied.comment if supplied else None,
+                    category_id=payload.category_id if payload else None,
+                    category_provided=(
+                        payload is not None and "category_id" in payload.model_fields_set
+                    ),
+                )
             )
+        except (StateConflict, TransitionNotAllowed) as exc:
+            raise ApiError(code="STATE_CONFLICT", message=str(exc), status_code=409) from exc
         except ValueError as exc:
             raise _map_value_error(exc) from exc
-    await _notify_workspace(request)
-    return {"ticket_id": str(ticket.id), "status": str(ticket.status)}
+    if not already_resolved:
+        await _notify_workspace(request)
+    return {
+        "ticket_id": str(ticket.id),
+        "status": str(ticket.status),
+        "interaction_rating": (
+            {"score": rating.score, "comment": rating.comment} if rating else None
+        ),
+        "already_resolved": already_resolved,
+    }
+
+
+@router.get("/users/{user_id}/interaction-ratings")
+async def get_user_interaction_ratings(
+    user_id: uuid.UUID,
+    operator: Annotated[Operator, Depends(require_operator)],
+    request: Request,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    async with request.app.state.deps.db.session_factory() as session:
+        if await session.get(User, user_id) is None:
+            raise ApiError(code="NOT_FOUND", message="User not found", status_code=404)
+        return await UserInteractionRatingRepository().for_user(
+            session, user_id, limit=limit, offset=offset
+        )
 
 
 @router.post("/tickets/{ticket_id}/close")
@@ -1038,12 +1264,19 @@ async def list_user_tickets(
     user_id: uuid.UUID,
     operator: Annotated[Operator, Depends(require_operator)],
     request: Request,
-    limit: int = Query(default=20, ge=1, le=100),
+    limit: int = Query(default=20, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    exclude_ticket_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     """Previous requests for the customer card (docs/06 §5)."""
     deps = request.app.state.deps
     async with deps.db.session_factory() as session:
-        tickets = await TicketRepository().list_for_user(session, user_id, limit=limit)
+        tickets = await TicketRepository().list_for_user(
+            session, user_id, limit=limit + 1, offset=offset,
+            exclude_ticket_id=exclude_ticket_id,
+        )
+        has_more = len(tickets) > limit
+        tickets = tickets[:limit]
         tag_map = await TagRepository().map_for_tickets(
             session, [ticket.id for ticket in tickets]
         )
@@ -1067,7 +1300,10 @@ async def list_user_tickets(
                 user_login=user_logins.get(ticket.user_id),
             )
             for ticket in tickets
-        ]
+        ],
+        "limit": limit,
+        "offset": offset,
+        "has_more": has_more,
     }
 
 
@@ -1465,18 +1701,13 @@ async def list_active_kb_articles(
                 )
         attachment_rows = []
         if articles:
-            # Owner (2026-11-26): tolerate the 0026 migration not being
-            # applied yet — hints must not 500 because of a missing table.
-            try:
-                attachment_rows = list(
-                    await session.scalars(
-                        select(KbAttachment).where(
-                            KbAttachment.article_id.in_({a.id for a in articles})
-                        )
+            attachment_rows = list(
+                await session.scalars(
+                    select(KbAttachment).where(
+                        KbAttachment.article_id.in_({a.id for a in articles})
                     )
                 )
-            except SQLAlchemyError:
-                attachment_rows = []
+            )
         attachments_by_article: dict[Any, list[KbAttachment]] = {}
         for item in attachment_rows:
             attachments_by_article.setdefault(item.article_id, []).append(item)
@@ -1486,6 +1717,7 @@ async def list_active_kb_articles(
                 "article_id": str(article.id),
                 "title": article.title,
                 "body": article.body,
+                "folder_id": str(article.folder_id) if article.folder_id else None,
                 "updated_at": article.updated_at.isoformat(),
                 "created_at": article.created_at.isoformat(),
                 "created_by": name_by_operator.get(article.created_by)

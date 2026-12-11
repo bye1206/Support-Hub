@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.exceptions import StateConflict
@@ -93,6 +93,66 @@ class ConversationRepository:
                 f"Conversation {conversation_id} changed concurrently"
             )
         return int(new_version)
+
+    # --- AI-stage follow-up "15+10" (owner request 2026-12-08) ---------
+
+    async def set_followup_schedule(
+        self,
+        session: AsyncSession,
+        conversation_id: uuid.UUID,
+        *,
+        question_at: datetime,
+        close_at: datetime,
+    ) -> None:
+        """Arm the silence timers (the latest AI answer wins, so repeated
+        answers never stack timers). Phase 1 restarts with the new anchor."""
+        await session.execute(
+            update(Conversation)
+            .where(Conversation.id == conversation_id)
+            .values(
+                ai_followup_question_at=question_at,
+                ai_followup_close_at=close_at,
+                ai_followup_question_sent_at=None,
+            )
+        )
+
+    async def clear_followup(self, session: AsyncSession, conversation_id: uuid.UUID) -> None:
+        """User activity / dialog left the AI stage: the timers are gone."""
+        await session.execute(
+            update(Conversation)
+            .where(Conversation.id == conversation_id)
+            .values(
+                ai_followup_question_at=None,
+                ai_followup_close_at=None,
+                ai_followup_question_sent_at=None,
+            )
+        )
+
+    async def mark_followup_question_sent(
+        self, session: AsyncSession, conversation_id: uuid.UUID, *, at: datetime
+    ) -> None:
+        await session.execute(
+            update(Conversation)
+            .where(Conversation.id == conversation_id)
+            .values(ai_followup_question_sent_at=at)
+        )
+
+    async def list_followup_due_ids(
+        self, session: AsyncSession, *, now: datetime, limit: int = 100
+    ) -> list[uuid.UUID]:
+        """AI_ACTIVE dialogs whose question or auto-close deadline arrived."""
+        stmt = (
+            select(Conversation.id)
+            .where(
+                Conversation.mode == DialogMode.AI_ACTIVE,
+                or_(
+                    Conversation.ai_followup_close_at <= now,
+                    Conversation.ai_followup_question_at <= now,
+                ),
+            )
+            .limit(limit)
+        )
+        return list((await session.scalars(stmt)).all())
 
 
 class SessionRepository:

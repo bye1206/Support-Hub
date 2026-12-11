@@ -12,10 +12,14 @@ from fastapi import FastAPI
 
 from app import __version__
 from app.api.admin import router as admin_router
+from app.api.admin_registers import router as admin_registers_router
 from app.api.health import router as health_router
+from app.api.history import router as history_router
+from app.api.notifications import router as notifications_router
 from app.api.operator import router as operator_router
 from app.api.operator_auth import router as operator_auth_router
 from app.api.tag_ingress import router as tag_ingress_router
+from app.api.team import router as team_router
 from app.api.ws import router as ws_router
 from app.config import Settings, get_settings
 from app.errors import install_error_handlers
@@ -34,9 +38,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # would start its own listener and double-process every DM. It runs in
     # the single arq worker process instead (app/worker/main.py).
     logger.info("Startup complete (env=%s, version=%s)", settings.app_env, __version__)
-    yield
-    await app.state.deps.close()
-    logger.info("Shutdown complete")
+    try:
+        yield
+    finally:
+        await app.state.deps.close()
+        logger.info("Shutdown complete")
 
 
 def create_app(deps: Dependencies | None = None) -> FastAPI:
@@ -58,7 +64,11 @@ def create_app(deps: Dependencies | None = None) -> FastAPI:
     app.include_router(tag_ingress_router)
     app.include_router(operator_auth_router)
     app.include_router(operator_router)
+    app.include_router(history_router)
+    app.include_router(notifications_router)
+    app.include_router(team_router)
     app.include_router(admin_router)
+    app.include_router(admin_registers_router)
     app.include_router(ws_router)
     return app
 

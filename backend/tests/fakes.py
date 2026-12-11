@@ -2,6 +2,8 @@
 
 from typing import Any
 
+from tests.test_operator_presence_guard import FakeRedis
+
 
 class FakeProbe:
     """Stands in for any infra client; may be told to raise."""
@@ -23,6 +25,20 @@ class FakeProbe:
 
     async def close(self) -> None:
         self.closed = True
+
+    def _store(self) -> FakeRedis:
+        if not hasattr(self, "_fake_store"):
+            self._fake_store = FakeRedis()
+        return self._fake_store
+
+    def lock(self, key: str) -> Any:
+        return self._store().lock(key)
+
+    async def eval(self, script: str, keys: list[str], args: list[str]) -> Any:
+        return await self._store().eval(script, keys, args)
+
+    async def publish_event(self, payload: str) -> None:
+        return None
 
 
 def make_deps(

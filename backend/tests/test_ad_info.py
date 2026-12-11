@@ -11,6 +11,7 @@ import pytest
 
 from app.models import User, UserIdentity
 from app.repositories.users import UserRepository
+from app.services import ad_info
 from app.services.ad_info import AdInfoService
 
 
@@ -63,6 +64,41 @@ async def make_user(session_factory, *, name: str | None, ext_id: str) -> uuid.U
         )
         await session.commit()
         return user.id
+
+
+def test_ad_caches_evict_oldest_without_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    ad_info._PHOTO_CACHE.clear()
+    ad_info._PHOTO_CACHE_BYTES = 0
+    ad_info._AD_MISS_CACHE.clear()
+    monkeypatch.setattr(ad_info, "_PHOTO_CACHE_MAX_ENTRIES", 2)
+    monkeypatch.setattr(ad_info, "_PHOTO_CACHE_MAX_BYTES", 5)
+    monkeypatch.setattr(ad_info, "_AD_MISS_MAX_ENTRIES", 2)
+    try:
+        ad_info._store_photo("old", b"12")
+        ad_info._store_photo("keep", b"34")
+        ad_info._store_photo("new", b"5")
+        assert list(ad_info._PHOTO_CACHE) == ["keep", "new"]
+        assert ad_info._PHOTO_CACHE_BYTES == 3
+        ad_info._store_photo("huge", b"123456")
+        assert "huge" not in ad_info._PHOTO_CACHE
+        assert ad_info._PHOTO_CACHE_BYTES == 3
+        ad_info._PHOTO_CACHE.clear()
+        ad_info._PHOTO_CACHE_BYTES = 0
+        monkeypatch.setattr(ad_info, "_PHOTO_CACHE_MAX_ENTRIES", 8)
+        ad_info._store_photo("a", b"123")
+        ad_info._store_photo("b", b"12")
+        ad_info._store_photo("c", b"1")
+        assert list(ad_info._PHOTO_CACHE) == ["b", "c"]
+        assert ad_info._PHOTO_CACHE_BYTES == 3
+        ad_info._mark_miss("one")
+        ad_info._mark_miss("two")
+        ad_info._mark_miss("three")
+        assert not ad_info._recently_missed("one")
+        assert ad_info._recently_missed("three")
+    finally:
+        ad_info._PHOTO_CACHE.clear()
+        ad_info._PHOTO_CACHE_BYTES = 0
+        ad_info._AD_MISS_CACHE.clear()
 
 
 @pytest.mark.anyio

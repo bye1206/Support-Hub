@@ -1,28 +1,39 @@
 """Administrative read models and role management (stage 9, D-047)."""
 
+import io
 import uuid
+from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Annotated
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Request, Response, UploadFile
-from pydantic import BaseModel, Field
+import anyio
+from fastapi import APIRouter, Depends, File, Form, Header, Request, Response, UploadFile
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import delete, desc, func, select
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.operator import _user_login_map
+from app.api.operator_auth import (
+    _validate_locked_token,
+    apply_presence,
+    publish_presence_changed,
+)
 from app.auth.operators import require_operator, require_role
+from app.config import get_settings
 from app.errors import ApiError
-from app.infra.file_storage import FileStorageError, LocalFileStorage
+from app.infra.file_storage import FileStorageError, FileTooLargeError, LocalFileStorage
 from app.models import (
     AuditActorType,
     AuditLog,
     KbArticle,
+    KbArticleLock,
     KbAttachment,
+    KbFolder,
     Operator,
     OperatorPresenceLog,
     OperatorRole,
+    PresenceStatus,
     Tag,
     Ticket,
     TicketCategory,
@@ -32,8 +43,21 @@ from app.models import (
     TicketStatusHistory,
     TicketTag,
 )
+from app.repositories.admin_statistics import operator_statistics, rating_summary
 from app.repositories.kb import KbRepository
+from app.repositories.outbox import OutboxRepository
 from app.repositories.ratings import TicketRatingRepository
+from app.services._tx import unit_of_work
+from app.services.kb_import import (
+    KB_IMPORT_MAX_ZIP_BYTES,
+    KbImportSource,
+    guess_attachment_mime,
+    pack_import_bundle,
+    replace_attachment_tokens,
+    unique_import_title,
+)
+from app.services.operator_presence_guard import PREFIX, activate
+from app.services.periods import MOSCOW, period_bounds
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 
@@ -48,6 +72,23 @@ class OperatorDeactivation(BaseModel):
 
 class OperatorLimit(BaseModel):
     max_active_tickets: int = Field(ge=1, le=100)
+
+
+class OperatorStatusUpdate(BaseModel):
+    status: PresenceStatus
+
+
+async def _operator_changed(
+    session: AsyncSession, operator_id: uuid.UUID, reason: str
+) -> None:
+    await OutboxRepository().register(
+        session,
+        event_type="operator.changed",
+        aggregate_type="operator",
+        aggregate_id=operator_id,
+        idempotency_key=f"operator.changed:{reason}:{uuid.uuid4()}",
+        payload={"operator_id": str(operator_id), "reason": reason},
+    )
 
 
 class CategoryWrite(BaseModel):
@@ -84,10 +125,11 @@ async def overview(
     """Return small operational counts without exposing message contents."""
     db = request.app.state.deps.db
     async with db.session_factory() as session:
-        ticket_count = await session.scalar(select(func.count()).select_from(Ticket))
-        active_operators = await session.scalar(
-            select(func.count()).select_from(Operator).where(Operator.is_active.is_(True))
-        )
+        ticket_count, active_operators = (await session.execute(select(
+            select(func.count()).select_from(Ticket).scalar_subquery(),
+            select(func.count()).select_from(Operator)
+            .where(Operator.is_active.is_(True)).scalar_subquery(),
+        ))).one()
     return {"tickets": ticket_count or 0, "active_operators": active_operators or 0}
 
 
@@ -603,6 +645,8 @@ async def update_operator_role(
                 details={"from": previous_role.value, "to": payload.role.value},
             )
         )
+        if previous_role != payload.role:
+            await _operator_changed(session, target.id, "role")
         await session.flush()
         result = _operator_view(target)
     return result
@@ -637,6 +681,8 @@ async def update_operator_limit(
                 details={"from": previous, "to": payload.max_active_tickets},
             )
         )
+        if previous != payload.max_active_tickets:
+            await _operator_changed(session, target.id, "limit")
         await session.flush()
         result = _operator_view(target)
     return result
@@ -653,7 +699,7 @@ async def deactivate_operator(
     db = request.app.state.deps.db
     async with db.session_factory() as session, session.begin():
         target = await session.scalar(
-            select(Operator).where(Operator.id == operator_id).with_for_update()
+            select(Operator).where(Operator.id == operator_id).with_for_update(key_share=True)
         )
         if target is None:
             raise ApiError(
@@ -698,7 +744,7 @@ async def deactivate_operator(
             replacement = await session.scalar(
                 select(Operator)
                 .where(Operator.id == payload.reassign_to)
-                .with_for_update()
+                .with_for_update(key_share=True)
             )
             if replacement is None or not replacement.is_active or replacement.id == target.id:
                 raise ApiError(
@@ -708,6 +754,9 @@ async def deactivate_operator(
                 )
             for ticket in active_tickets:
                 ticket.assignee_id = replacement.id
+                ticket.assigned_at = datetime.now(UTC)
+                if ticket.pending_assignee_id == target.id:
+                    ticket.pending_assignee_id = None
                 ticket.updated_at = datetime.now(UTC)
                 session.add(
                     AuditLog(
@@ -723,6 +772,19 @@ async def deactivate_operator(
                         },
                     )
                 )
+        pending_only = (
+            await session.scalars(
+                select(Ticket)
+                .where(
+                    Ticket.pending_assignee_id == target.id,
+                    Ticket.status.not_in(("RESOLVED", "CLOSED")),
+                )
+                .with_for_update()
+            )
+        ).all()
+        for ticket in pending_only:
+            ticket.pending_assignee_id = None
+            ticket.updated_at = datetime.now(UTC)
         target.is_active = False
         session.add(
             AuditLog(
@@ -734,39 +796,67 @@ async def deactivate_operator(
                 details={"reassigned_tickets": len(active_tickets)},
             )
         )
+        await _operator_changed(session, target.id, "deactivated")
         await session.flush()
         result = _operator_view(target)
     return result
 
 
-@router.get("/audit")
-async def list_audit(
+@router.put("/operators/{operator_id}/status")
+async def update_operator_status(
+    operator_id: uuid.UUID,
+    payload: OperatorStatusUpdate,
     request: Request,
-    _actor: Annotated[
-        Operator, Depends(require_role(OperatorRole.SUPERVISOR, OperatorRole.ADMIN))
-    ],
-) -> dict[str, list[dict[str, str | None]]]:
-    """List audit metadata only; arbitrary details can contain sensitive data."""
-    db = request.app.state.deps.db
-    async with db.session_factory() as session:
-        entries = (
-            await session.scalars(
-                select(AuditLog).order_by(desc(AuditLog.created_at)).limit(100)
-            )
-        ).all()
-    return {
-        "entries": [
-            {
-                "audit_id": str(entry.id),
-                "actor_type": entry.actor_type.value,
-                "action": entry.action,
-                "entity_type": entry.entity_type,
-                "entity_id": str(entry.entity_id) if entry.entity_id else None,
-                "created_at": entry.created_at.isoformat(),
-            }
-            for entry in entries
-        ]
-    }
+    actor: Annotated[Operator, Depends(require_role(OperatorRole.ADMIN))],
+    authorization: Annotated[str | None, Header()] = None,
+) -> dict[str, object]:
+    """Admin sets an employee's presence; same rules as the own status switch."""
+    deps = request.app.state.deps
+    async with deps.redis.lock(PREFIX + str(operator_id) + ":lock"):
+        await _validate_locked_token(deps, actor.id, authorization)
+        async with deps.db.session_factory() as session:
+            async with unit_of_work(session):
+                target = await session.scalar(
+                    select(Operator).where(Operator.id == operator_id).with_for_update()
+                )
+                if target is None:
+                    raise ApiError(
+                        "OPERATOR_NOT_FOUND", "Operator was not found", status_code=404
+                    )
+                if not target.is_active:
+                    raise ApiError(
+                        "OPERATOR_DEACTIVATED",
+                        "This operator profile is deactivated",
+                        status_code=409,
+                    )
+                previous = target.presence_status
+                if previous != payload.status:
+                    session.add(
+                        AuditLog(
+                            actor_type=AuditActorType.OPERATOR,
+                            actor_id=actor.id,
+                            action="operator.presence_changed",
+                            entity_type="operator",
+                            entity_id=target.id,
+                            details={
+                                "from": previous.value,
+                                "to": payload.status.value,
+                                "by_admin": True,
+                            },
+                        )
+                    )
+                    await _operator_changed(session, target.id, "presence")
+                    await apply_presence(session, target, payload.status)
+                    if (
+                        payload.status == PresenceStatus.ACTIVE
+                        and previous != PresenceStatus.ACTIVE
+                    ):
+                        await activate(deps.redis, target.id)
+            await session.refresh(target)
+            result = _operator_view(target)
+    if previous != payload.status:
+        await publish_presence_changed(deps)
+    return result
 
 
 @router.get("/stats/operators")
@@ -776,6 +866,7 @@ async def operator_stats(
         Operator, Depends(require_role(OperatorRole.SUPERVISOR, OperatorRole.ADMIN))
     ],
     date: str = "",
+    summary_only: bool = False,
 ) -> dict[str, list[dict[str, object]]]:
     """Per-operator workload and satisfaction (owner request, 2026-11-20).
 
@@ -785,79 +876,10 @@ async def operator_stats(
     ticket_ratings; sla_breached counts the breach events on the dialogs
     assigned to the operator.
     """
-    from datetime import date as date_type
-
-    from sqlalchemy import Date, cast
-
+    bounds = period_bounds("day", date) if date else None
     db = request.app.state.deps.db
     async with db.session_factory() as session:
-        operators = (
-            await session.scalars(select(Operator).order_by(Operator.display_name))
-        ).all()
-        terminal = [TicketStatus.RESOLVED.value, TicketStatus.CLOSED.value]
-        day: date_type | None = None
-        if date:
-            try:
-                day = date_type.fromisoformat(date)
-            except ValueError:
-                raise ApiError(
-                    code="VALIDATION_ERROR", message="date must be YYYY-MM-DD"
-                ) from None
-        rows: list[dict[str, object]] = []
-        for operator in operators:
-            base = select(func.count()).select_from(Ticket).where(
-                Ticket.assignee_id == operator.id,
-                Ticket.status.in_(terminal),
-            )
-            dialogs_total = await session.scalar(base) or 0
-            dialogs_day = 0
-            if day is not None:
-                dialogs_day = (
-                    await session.scalar(
-                        base.where(cast(Ticket.updated_at, Date) == day)
-                    )
-                ) or 0
-            rating_rows = (
-                await session.scalars(
-                    select(TicketRating)
-                    .where(TicketRating.operator_id == operator.id)
-                    .order_by(desc(TicketRating.created_at))
-                )
-            ).all()
-            avg = (
-                sum(r.score for r in rating_rows) / len(rating_rows)
-                if rating_rows
-                else None
-            )
-            sla_breached = await session.scalar(
-                select(func.count())
-                .select_from(TicketStatusHistory)
-                .join(Ticket, Ticket.id == TicketStatusHistory.ticket_id)
-                .where(
-                    Ticket.assignee_id == operator.id,
-                    TicketStatusHistory.kind == TicketHistoryKind.SLA_BREACHED.value,
-                )
-            ) or 0
-            rows.append(
-                {
-                    "operator_id": str(operator.id),
-                    "name": operator.display_name or operator.email,
-                    "email": operator.email,
-                    "dialogs_total": dialogs_total,
-                    "dialogs_day": dialogs_day,
-                    "avg_rating": round(avg, 2) if avg is not None else None,
-                    "ratings_count": len(rating_rows),
-                    "sla_breached": sla_breached,
-                    "ratings": [
-                        {
-                            "score": r.score,
-                            "review": r.review_text,
-                            "created_at": r.created_at.isoformat(),
-                        }
-                        for r in rating_rows
-                    ],
-                }
-            )
+        rows = await operator_statistics(session, bounds, summary_only=summary_only)
     return {"operators": rows}
 
 
@@ -918,8 +940,8 @@ async def operator_stats_presence(
         days: set[date_type] = set()
 
         def track(lo: datetime, hi: datetime) -> None:
-            day = lo.date()
-            last = hi.date()
+            day = lo.astimezone(MOSCOW).date()
+            last = (hi - timedelta(microseconds=1)).astimezone(MOSCOW).date()
             while day <= last:
                 days.add(day)
                 day += timedelta(days=1)
@@ -935,25 +957,7 @@ async def operator_stats_presence(
 
 
 def _period_range(period: str, date: str, month: str) -> tuple[datetime, datetime] | None:
-    """[start, end) for the card periods: day / month / all time."""
-    from datetime import date as date_type
-    from datetime import timedelta
-
-    try:
-        if period == "day" and date:
-            day = date_type.fromisoformat(date)
-            start = datetime(day.year, day.month, day.day, tzinfo=UTC)
-            return start, start + timedelta(days=1)
-        if period == "month" and month:
-            year, mon = (int(part) for part in month.split("-"))
-            start = datetime(year, mon, 1, tzinfo=UTC)
-            nxt_year, nxt_mon = (year + 1, 1) if mon == 12 else (year, mon + 1)
-            return start, datetime(nxt_year, nxt_mon, 1, tzinfo=UTC)
-    except ValueError:
-        raise ApiError(
-            code="VALIDATION_ERROR", message="Bad period parameters"
-        ) from None
-    return None
+    return period_bounds(period, date or None, month or None)
 
 
 @router.get("/stats/operator/{operator_id}")
@@ -966,11 +970,10 @@ async def operator_stats_detail(
     period: str = "all",
     date: str = "",
     month: str = "",
+    summary_only: bool = False,
 ) -> dict[str, object]:
     """One operator's counters for a card period (owner request, 2026-11-20):
     chats closed, average rating + the rating list, SLA breach events."""
-    from sqlalchemy import Date, cast
-
     db = request.app.state.deps.db
     async with db.session_factory() as session:
         operator = await session.get(Operator, operator_id)
@@ -985,27 +988,32 @@ async def operator_stats_detail(
             Ticket.status.in_(terminal),
         )
         if rng is not None:
-            chat_base = chat_base.where(cast(Ticket.updated_at, Date) >= rng[0].date())
-            chat_base = chat_base.where(cast(Ticket.updated_at, Date) < rng[1].date())
-        chats = await session.scalar(chat_base) or 0
-        rating_query = select(TicketRating).where(
-            TicketRating.operator_id == operator.id
-        )
+            chat_base = chat_base.where(Ticket.updated_at >= rng[0])
+            chat_base = chat_base.where(Ticket.updated_at < rng[1])
+        rating_clauses = [TicketRating.operator_id == operator.id]
         if rng is not None:
-            rating_query = rating_query.where(
+            rating_clauses.extend([
                 TicketRating.created_at >= rng[0],
                 TicketRating.created_at < rng[1],
+            ])
+        chats, ratings_count, average = (await session.execute(
+            select(chat_base.scalar_subquery(), func.count(), func.avg(TicketRating.score))
+            .select_from(TicketRating).where(*rating_clauses)
+        )).one()
+        avg = round(float(average), 2) if average is not None else None
+        ratings: list[dict[str, object]] = []
+        if not summary_only:
+            rating_rows = await session.stream(
+                select(TicketRating.score, TicketRating.review_text, TicketRating.created_at)
+                .where(*rating_clauses).order_by(desc(TicketRating.created_at))
+                .execution_options(yield_per=1000)
             )
-        rating_rows = (
-            await session.scalars(rating_query.order_by(desc(TicketRating.created_at)))
-        ).all()
-        avg = (
-            sum(r.score for r in rating_rows) / len(rating_rows)
-            if rating_rows
-            else None
-        )
+            ratings = [
+                {"score": score, "review": review, "created_at": created_at.isoformat()}
+                async for score, review, created_at in rating_rows
+            ]
         sla_query = (
-            select(TicketStatusHistory)
+            select(TicketStatusHistory.changed_at)
             .join(Ticket, Ticket.id == TicketStatusHistory.ticket_id)
             .where(
                 Ticket.assignee_id == operator.id,
@@ -1017,23 +1025,25 @@ async def operator_stats_detail(
                 TicketStatusHistory.changed_at >= rng[0],
                 TicketStatusHistory.changed_at < rng[1],
             )
-        sla_rows = (
-            await session.scalars(sla_query.order_by(desc(TicketStatusHistory.changed_at)))
-        ).all()
+        breach_events: list[str] = []
+        if summary_only:
+            sla_breached = await session.scalar(
+                sla_query.with_only_columns(func.count(), maintain_column_froms=True),
+            ) or 0
+        else:
+            sla_rows = await session.stream_scalars(
+                sla_query.order_by(desc(TicketStatusHistory.changed_at))
+                .execution_options(yield_per=1000)
+            )
+            breach_events = [changed_at.isoformat() async for changed_at in sla_rows]
+            sla_breached = len(breach_events)
     return {
         "chats": chats,
-        "avg_rating": round(avg, 2) if avg is not None else None,
-        "ratings_count": len(rating_rows),
-        "ratings": [
-            {
-                "score": r.score,
-                "review": r.review_text,
-                "created_at": r.created_at.isoformat(),
-            }
-            for r in rating_rows
-        ],
-        "sla_breached": len(sla_rows),
-        "breach_events": [r.changed_at.isoformat() for r in sla_rows],
+        "avg_rating": avg,
+        "ratings_count": ratings_count,
+        "ratings": ratings,
+        "sla_breached": sla_breached,
+        "breach_events": breach_events,
     }
 
 
@@ -1051,20 +1061,9 @@ async def operator_stats_dialogs(
 ) -> dict[str, list[dict[str, object]]]:
     """The operator's closed dialogs for the mini history table (owner,
     2026-11-20): filters by day and by score range, newest first."""
-    from datetime import date as date_type
-
-    from sqlalchemy import Date, cast
-
+    bounds = period_bounds("day", date) if date else None
     db = request.app.state.deps.db
     async with db.session_factory() as session:
-        day: date_type | None = None
-        if date:
-            try:
-                day = date_type.fromisoformat(date)
-            except ValueError:
-                raise ApiError(
-                    code="VALIDATION_ERROR", message="date must be YYYY-MM-DD"
-                ) from None
         query = (
             select(Ticket)
             .outerjoin(TicketRating, TicketRating.ticket_id == Ticket.id)
@@ -1073,23 +1072,12 @@ async def operator_stats_dialogs(
                 Ticket.status.in_([TicketStatus.RESOLVED.value, TicketStatus.CLOSED.value]),
             )
         )
-        if day is not None:
-            query = query.where(cast(Ticket.updated_at, Date) == day)
+        if bounds is not None:
+            query = query.where(Ticket.updated_at >= bounds[0], Ticket.updated_at < bounds[1])
         if min_score is not None:
             query = query.where(TicketRating.score >= min_score)
         if max_score is not None:
             query = query.where(TicketRating.score <= max_score)
-        # Owner (2026-11-20): the table shows the user's login.
-        user_logins = await _user_login_map(
-            session,
-            list(
-                await session.scalars(
-                    select(Ticket.user_id)
-                    .where(Ticket.assignee_id == operator_id)
-                    .distinct()
-                )
-            ),
-        )
         rows = (
             await session.execute(
                 query.add_columns(
@@ -1097,6 +1085,9 @@ async def operator_stats_dialogs(
                 ).order_by(desc(Ticket.updated_at)).limit(min(max(limit, 1), 100))
             )
         ).all()
+        user_logins = await _user_login_map(
+            session, list({ticket.user_id for ticket, _score, _review in rows}),
+        )
     return {
         "dialogs": [
             {
@@ -1119,51 +1110,49 @@ async def ai_stats(
     _actor: Annotated[
         Operator, Depends(require_role(OperatorRole.SUPERVISOR, OperatorRole.ADMIN))
     ],
+    summary_only: bool = False,
 ) -> dict[str, object]:
     """AI bot satisfaction and handoff counts (owner request, 2026-11-20)."""
     db = request.app.state.deps.db
     async with db.session_factory() as session:
-        ai_ratings = (
-            await session.scalars(
-                select(TicketRating)
+        ratings_count, avg = await rating_summary(session, TicketRating.target == "AI")
+        ratings: list[dict[str, object]] = []
+        if not summary_only:
+            ai_ratings = await session.stream(
+                select(TicketRating.score, TicketRating.review_text, TicketRating.created_at)
                 .where(TicketRating.target == "AI")
-                .order_by(desc(TicketRating.created_at))
+                .order_by(desc(TicketRating.created_at)).execution_options(yield_per=1000)
             )
-        ).all()
-        avg = (
-            sum(r.score for r in ai_ratings) / len(ai_ratings)
-            if ai_ratings
-            else None
-        )
+            ratings = [
+                {"score": score, "review": review, "created_at": created_at.isoformat()}
+                async for score, review, created_at in ai_ratings
+            ]
         terminal = [TicketStatus.RESOLVED.value, TicketStatus.CLOSED.value]
-        closed_total = await session.scalar(
-            select(func.count())
-            .select_from(Ticket)
-            .where(Ticket.status.in_(terminal))
-        ) or 0
-        # Dialogs the AI handed to operators: distinct conversations with a
-        # handoff.accepted event.
-        handed_off = await session.scalar(
+        closed_total, handed_off, closed_handed_off = (await session.execute(select(
+            select(func.count()).select_from(Ticket)
+            .where(Ticket.status.in_(terminal)).scalar_subquery(),
             select(func.count(func.distinct(AuditLog.entity_id)))
             .select_from(AuditLog)
+            .join(Ticket, Ticket.conversation_id == AuditLog.entity_id)
             .where(
                 AuditLog.action == "handoff.accepted",
                 AuditLog.entity_type == "conversation",
-            )
-        ) or 0
+            ).scalar_subquery(),
+            select(func.count(func.distinct(AuditLog.entity_id)))
+            .select_from(AuditLog)
+            .join(Ticket, Ticket.conversation_id == AuditLog.entity_id)
+            .where(
+                AuditLog.action == "handoff.accepted",
+                AuditLog.entity_type == "conversation",
+                Ticket.status.in_(terminal),
+            ).scalar_subquery(),
+        ))).one()
     return {
-        "avg_rating": round(avg, 2) if avg is not None else None,
-        "ratings_count": len(ai_ratings),
-        "ratings": [
-            {
-                "score": r.score,
-                "review": r.review_text,
-                "created_at": r.created_at.isoformat(),
-            }
-            for r in ai_ratings
-        ],
+        "avg_rating": avg,
+        "ratings_count": ratings_count,
+        "ratings": ratings,
         "chats_closed": closed_total,
-        "chats_no_handoff": max(0, closed_total - handed_off),
+        "chats_no_handoff": max(0, closed_total - closed_handed_off),
         "handoffs": handed_off,
     }
 
@@ -1179,37 +1168,46 @@ async def total_stats(
     next to the AI bot — every dialog, not just the AI's share."""
     db = request.app.state.deps.db
     async with db.session_factory() as session:
-        chats_total = await session.scalar(
-            select(func.count()).select_from(Ticket)
-        ) or 0
         terminal = [TicketStatus.RESOLVED.value, TicketStatus.CLOSED.value]
-        chats_closed = await session.scalar(
-            select(func.count())
+        chats_total, chats_closed = (await session.execute(
+            select(func.count(), func.count().filter(Ticket.status.in_(terminal)))
             .select_from(Ticket)
-            .where(Ticket.status.in_(terminal))
-        ) or 0
-        all_scores = (
-            await session.scalars(select(TicketRating.score))
-        ).all()
-        avg = sum(all_scores) / len(all_scores) if all_scores else None
+        )).one()
+        ratings_count, avg = await rating_summary(session)
     return {
         "chats_total": chats_total,
         "chats_open": max(0, chats_total - chats_closed),
         "chats_closed": chats_closed,
-        "avg_rating": round(avg, 2) if avg is not None else None,
-        "ratings_count": len(all_scores),
+        "avg_rating": avg,
+        "ratings_count": ratings_count,
     }
 
 
 class KbWrite(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     body: str = Field(min_length=1)
+    folder_id: uuid.UUID | None = None
 
 
 class KbPatch(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     body: str | None = Field(default=None, min_length=1)
     is_active: bool | None = None
+    folder_id: uuid.UUID | None = None
+    expected_updated_at: datetime | None = None
+
+
+class KbLinkWrite(BaseModel):
+    target_id: uuid.UUID
+
+
+class KbVersionRestore(BaseModel):
+    expected_updated_at: datetime | None = None
+
+
+class KbFolderWrite(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    parent_id: uuid.UUID | None = None
 
 
 async def _operator_name_map(
@@ -1229,7 +1227,11 @@ async def _operator_name_map(
 def _kb_view(
     article: KbArticle,
     names: dict[uuid.UUID, str],
-    attachments: list[KbAttachment] | None = None,
+    attachments: list[KbAttachment],
+    *,
+    lock: KbArticleLock | None = None,
+    links: list[uuid.UUID] | None = None,
+    actor_id: uuid.UUID | None = None,
 ) -> dict[str, object]:
     return {
         "article_id": str(article.id),
@@ -1237,6 +1239,7 @@ def _kb_view(
         "body": article.body,
         "is_active": article.is_active,
         "created_at": article.created_at.isoformat(),
+        "folder_id": str(article.folder_id) if article.folder_id else None,
         "updated_at": article.updated_at.isoformat(),
         # Owner (2026-11-25): attribution — who added, who edited last.
         "created_by": names.get(article.created_by) if article.created_by else None,
@@ -1251,77 +1254,251 @@ def _kb_view(
                 "mime_type": item.mime_type,
                 "size_bytes": item.size_bytes,
             }
-            for item in (attachments or [])
+            for item in attachments
         ],
+        "lock": _kb_lock_view(lock, names, actor_id),
+        "links": [str(target) for target in links or []],
     }
+
+
+def _kb_lock_view(
+    lock: KbArticleLock | None, names: dict[uuid.UUID, str],
+    actor_id: uuid.UUID | None = None,
+) -> dict[str, object] | None:
+    if lock is None:
+        return None
+    return {
+        "operator_id": str(lock.operator_id),
+        "operator_name": names.get(lock.operator_id),
+        "acquired_at": lock.acquired_at.isoformat(),
+        "expires_at": lock.expires_at.isoformat(),
+        "held_by_me": actor_id is not None and lock.operator_id == actor_id,
+    }
+
+
+async def _kb_views(
+    session: AsyncSession, articles: list[KbArticle], actor: Operator,
+) -> list[dict[str, object]]:
+    ids = {article.id for article in articles}
+    repo = KbRepository()
+    locks = await repo.active_locks(session, ids)
+    links = await repo.links_from(session, ids)
+    operator_ids = {
+        operator_id
+        for article in articles
+        for operator_id in (article.created_by, article.updated_by, article.deleted_by)
+        if operator_id
+    } | {lock.operator_id for lock in locks.values()}
+    names = await _operator_name_map(session, operator_ids)
+    attachments = await _kb_attachment_map(session, ids)
+    return [
+        _kb_view(
+            article, names, attachments.get(article.id, []),
+            lock=locks.get(article.id), links=links.get(article.id, []), actor_id=actor.id,
+        )
+        for article in articles
+    ]
+
+
+async def _kb_event(
+    session: AsyncSession,
+    event_type: str,
+    actor: Operator,
+    *,
+    article_id: uuid.UUID | None = None,
+    reason: str | None = None,
+    lock: dict[str, object] | None = None,
+) -> None:
+    await OutboxRepository().register(
+        session,
+        event_type=event_type,
+        aggregate_type="kb_article" if article_id else "kb_folder",
+        aggregate_id=article_id,
+        idempotency_key=f"{event_type}:{article_id}:{uuid.uuid4()}",
+        payload={
+            "article_id": str(article_id) if article_id else None,
+            "actor_id": str(actor.id),
+            "actor_name": actor.display_name or actor.email.split("@")[0],
+            "reason": reason,
+            "lock": lock,
+            "at": datetime.now(UTC).isoformat(),
+        },
+    )
+
+
+def _kb_lock_holder_message(lock: KbArticleLock, names: dict[uuid.UUID, str]) -> str:
+    holder = names.get(lock.operator_id) or "другой оператор"
+    since = lock.acquired_at.astimezone(MOSCOW).strftime("%H:%M")
+    return f"Заметку редактирует {holder} · с {since}. Дождитесь окончания правки."
+
+
+async def _kb_require_editable(
+    session: AsyncSession, article_id: uuid.UUID, actor: Operator, *, own_lock: bool,
+) -> KbArticleLock | None:
+    lock = (await KbRepository().active_locks(session, {article_id})).get(article_id)
+    if lock is not None and lock.operator_id != actor.id:
+        names = await _operator_name_map(session, {lock.operator_id})
+        raise ApiError(
+            "KB_LOCKED", _kb_lock_holder_message(lock, names), status_code=409,
+            details={"lock": _kb_lock_view(lock, names, actor.id)},
+        )
+    if own_lock and lock is None:
+        raise ApiError(
+            "KB_LOCK_REQUIRED",
+            "Режим правки истёк или не был начат. Нажмите «Править» и сохраните снова — "
+            "черновик сохранён на этой странице.",
+            status_code=409,
+        )
+    return lock
+
+
+def _kb_check_expected(article: KbArticle, expected: datetime | None) -> None:
+    if expected is not None and article.updated_at != expected:
+        raise ApiError(
+            "KB_CONFLICT",
+            "Заметка изменена другим оператором после начала правки. "
+            "Обновите заметку и перенесите свои изменения.",
+            status_code=409,
+            details={"updated_at": article.updated_at.isoformat()},
+        )
+
+
+async def _kb_locked_article(session: AsyncSession, article_id: uuid.UUID) -> KbArticle:
+    article = await session.get(KbArticle, article_id, with_for_update=True)
+    if article is None or article.deleted_at is not None:
+        raise ApiError("KB_NOT_FOUND", "Article was not found", status_code=404)
+    return article
 
 
 async def _kb_attachment_map(
     session: AsyncSession, article_ids: set[uuid.UUID]
 ) -> dict[uuid.UUID, list[KbAttachment]]:
-    """Attachments grouped per article (Owner, 2026-11-26).
-
-    Tolerates the 0026 migration not being applied yet: the KB lists and
-    the composer hints must not 500 because the table is missing."""
     if not article_ids:
         return {}
-    try:
-        rows = await session.scalars(
-            select(KbAttachment).where(KbAttachment.article_id.in_(article_ids))
-        )
-    except SQLAlchemyError:
-        return {}
+    rows = await session.scalars(
+        select(KbAttachment).where(KbAttachment.article_id.in_(article_ids))
+    )
     grouped: dict[uuid.UUID, list[KbAttachment]] = {}
     for row in rows:
         grouped.setdefault(row.article_id, []).append(row)
     return grouped
 
 
+def _folder_view(folder: KbFolder) -> dict[str, object]:
+    return {
+        "folder_id": str(folder.id),
+        "name": folder.name,
+        "parent_id": str(folder.parent_id) if folder.parent_id else None,
+    }
+
+
+@router.get("/kb/folders")
+async def list_kb_folders(
+    request: Request,
+    _actor: Annotated[Operator, Depends(require_operator)],
+) -> dict[str, object]:
+    db = request.app.state.deps.db
+    async with db.session_factory() as session:
+        folders = await KbRepository().list_folders(session)
+        result: dict[str, object] = {"folders": [_folder_view(folder) for folder in folders]}
+    return result
+
+
+@router.post("/kb/folders", status_code=201)
+async def create_kb_folder(
+    payload: KbFolderWrite,
+    request: Request,
+    actor: Annotated[Operator, Depends(require_operator)],
+) -> dict[str, object]:
+    db = request.app.state.deps.db
+    async with db.session_factory() as session, session.begin():
+        folder = await KbRepository().create_folder(
+            session, name=payload.name, parent_id=payload.parent_id
+        )
+        await _kb_event(session, "kb.folder.changed", actor, reason="created")
+        session.add(AuditLog(
+            actor_type=AuditActorType.OPERATOR, actor_id=actor.id,
+            action="kb.folder_created", entity_type="kb_folder", entity_id=folder.id,
+            details={"name": folder.name},
+        ))
+        result = _folder_view(folder)
+    return result
+
+
+@router.put("/kb/folders/{folder_id}")
+async def rename_kb_folder(
+    folder_id: uuid.UUID,
+    payload: KbFolderWrite,
+    request: Request,
+    actor: Annotated[Operator, Depends(require_operator)],
+) -> dict[str, object]:
+    db = request.app.state.deps.db
+    async with db.session_factory() as session, session.begin():
+        repo = KbRepository()
+        folder = await repo.require_folder(session, folder_id)
+        parent_id = (
+            payload.parent_id if "parent_id" in payload.model_fields_set else folder.parent_id
+        )
+        await repo.update_folder(session, folder, name=payload.name, parent_id=parent_id)
+        await _kb_event(session, "kb.folder.changed", actor, reason="updated")
+        result = _folder_view(folder)
+    return result
+
+
+@router.delete("/kb/folders/{folder_id}", status_code=204)
+async def delete_kb_folder(
+    folder_id: uuid.UUID,
+    request: Request,
+    actor: Annotated[Operator, Depends(require_operator)],
+) -> None:
+    db = request.app.state.deps.db
+    async with db.session_factory() as session, session.begin():
+        repo = KbRepository()
+        folder = await repo.require_folder(session, folder_id)
+        await repo.delete_folder(session, folder)
+        await _kb_event(session, "kb.folder.changed", actor, reason="deleted")
+
+
 @router.get("/kb")
 async def list_kb_articles(
     request: Request,
-    _actor: Annotated[Operator, Depends(require_operator)],
+    actor: Annotated[Operator, Depends(require_operator)],
 ) -> dict[str, object]:
     """The knowledge base reference (owner request, 2026-11-23, plan 8;
     2026-11-25: readable by every operator — they maintain it too)."""
     db = request.app.state.deps.db
     async with db.session_factory() as session:
         articles = await KbRepository().list_all(session)
-        names = await _operator_name_map(
-            session,
-            {a.created_by for a in articles if a.created_by}
-            | {a.updated_by for a in articles if a.updated_by},
-        )
-        attachments = await _kb_attachment_map(session, {a.id for a in articles})
-    return {
-        "articles": [
-            _kb_view(article, names, attachments.get(article.id))
-            for article in articles
-        ]
-    }
+        views = await _kb_views(session, articles, actor)
+    return {"articles": views}
 
 
 @router.get("/kb/archive")
 async def list_kb_archive(
     request: Request,
-    _actor: Annotated[Operator, Depends(require_operator)],
+    actor: Annotated[Operator, Depends(require_operator)],
 ) -> dict[str, object]:
     """Owner (2026-11-25): 'Недавно удалённые' — restorable for 14 days."""
     db = request.app.state.deps.db
     async with db.session_factory() as session:
         articles = await KbRepository().list_archive(session)
-        names = await _operator_name_map(
-            session,
-            {a.created_by for a in articles if a.created_by}
-            | {a.deleted_by for a in articles if a.deleted_by},
-        )
-        attachments = await _kb_attachment_map(session, {a.id for a in articles})
-    return {
-        "articles": [
-            _kb_view(article, names, attachments.get(article.id))
-            for article in articles
-        ]
-    }
+        views = await _kb_views(session, articles, actor)
+    return {"articles": views}
+
+
+@router.get("/kb/{article_id}")
+async def get_kb_article(
+    article_id: uuid.UUID,
+    request: Request,
+    actor: Annotated[Operator, Depends(require_operator)],
+) -> dict[str, object]:
+    db = request.app.state.deps.db
+    async with db.session_factory() as session:
+        article = await KbRepository().get(session, article_id)
+        if article is None:
+            raise ApiError("KB_NOT_FOUND", "Article was not found", status_code=404)
+        views = await _kb_views(session, [article], actor)
+    return views[0]
 
 
 @router.post("/kb", status_code=201)
@@ -1334,17 +1511,254 @@ async def create_kb_article(
     db = request.app.state.deps.db
     async with db.session_factory() as session, session.begin():
         article = await KbRepository().create(
-            session, title=payload.title, body=payload.body, author=actor
+            session, title=payload.title, body=payload.body, author=actor,
+            folder_id=payload.folder_id,
         )
         session.add(AuditLog(
             actor_type=AuditActorType.OPERATOR, actor_id=actor.id,
             action="kb.created", entity_type="kb_article", entity_id=article.id,
             details={"title": article.title},
         ))
+        await _kb_event(session, "kb.article.updated", actor, article_id=article.id,
+                        reason="created")
         names = await _operator_name_map(
             session, {article.created_by} if article.created_by else set()
         )
-    return _kb_view(article, names)
+    return _kb_view(article, names, [], links=[], actor_id=actor.id)
+
+
+async def _pack_import_bundle(parts: list[tuple[str, bytes]]) -> bytes:
+    return await anyio.to_thread.run_sync(pack_import_bundle, parts)
+
+
+async def _read_upload(file: UploadFile, limit: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while chunk := await file.read(1024 * 1024):
+        total += len(chunk)
+        if total > limit:
+            raise ApiError(
+                "FILE_TOO_LARGE",
+                f"Файл больше {KB_IMPORT_MAX_ZIP_BYTES // (1024 * 1024)} МБ",
+                status_code=413,
+                details={"max_size_bytes": KB_IMPORT_MAX_ZIP_BYTES},
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@router.post("/kb/import")
+async def import_kb_pages(
+    request: Request,
+    actor: Annotated[Operator, Depends(require_operator)],
+    file: Annotated[UploadFile | None, File()] = None,
+    assets: Annotated[list[UploadFile] | None, File()] = None,
+    paths: Annotated[list[str] | None, Form()] = None,
+    dry_run: Annotated[bool, Form()] = True,
+    folder_id: Annotated[uuid.UUID | None, Form()] = None,
+) -> dict[str, object]:
+    """Owner (2026-12-02): Confluence "Export to HTML" (.zip) or a single
+    .html page becomes independent articles with folders and attachments.
+    A browser-saved page can be a zip of the html plus its *_files folder,
+    or a multipart folder upload (`assets` + matching `paths`).
+    dry_run=true only parses and previews, nothing is written."""
+    uploads = [
+        item for item in [file, *(assets or [])] if item is not None and item.filename
+    ]
+    if not uploads:
+        raise ApiError("EMPTY_FILE", "Файл пустой", status_code=422)
+    relative = list(paths or [])
+    if relative and len(relative) != len(uploads):
+        raise ApiError(
+            "IMPORT_UNSUPPORTED",
+            "Число путей не совпадает с числом файлов папки",
+            status_code=422,
+        )
+    parts: list[tuple[str, bytes]] = []
+    total = 0
+    for index, upload in enumerate(uploads):
+        payload = await _read_upload(upload, KB_IMPORT_MAX_ZIP_BYTES - total)
+        total += len(payload)
+        if total > KB_IMPORT_MAX_ZIP_BYTES:
+            raise ApiError(
+                "FILE_TOO_LARGE",
+                f"Файл больше {KB_IMPORT_MAX_ZIP_BYTES // (1024 * 1024)} МБ",
+                status_code=413,
+                details={"max_size_bytes": KB_IMPORT_MAX_ZIP_BYTES},
+            )
+        fallback = upload.filename or ""
+        raw_name = (relative[index] if relative else fallback).replace("\\", "/").strip()
+        if relative and not raw_name:
+            raise ApiError(
+                "IMPORT_UNSUPPORTED", "У файла папки нет относительного пути", status_code=422,
+            )
+        parts.append((raw_name, payload))
+    if len(parts) == 1 and not relative:
+        name = parts[0][0]
+        data = parts[0][1]
+        if not name.lower().endswith((".html", ".htm", ".zip", ".pdf", ".docx")):
+            raise ApiError(
+                "IMPORT_UNSUPPORTED",
+                "Поддерживаются файлы .html, .htm, .zip, .pdf и .docx",
+                status_code=422,
+            )
+        if not data:
+            raise ApiError("EMPTY_FILE", "Файл пустой", status_code=422)
+        folder_bundle = False
+    else:
+        html_parts = [
+            item for item in parts
+            if item[0].lower().endswith((".html", ".htm")) and item[1]
+        ]
+        if not html_parts:
+            raise ApiError(
+                "IMPORT_UNSUPPORTED",
+                "В выбранной папке нет HTML-страницы",
+                status_code=422,
+            )
+        display = html_parts[0][0].rsplit("/", 1)[-1] or "страница.html"
+        name = display if len(html_parts) == 1 else "saved-page.zip"
+        data = await _pack_import_bundle(parts)
+        folder_bundle = True
+    source = KbImportSource(data, "saved-page.zip" if folder_bundle else name)
+    plan = await anyio.to_thread.run_sync(source.build_plan)
+    if dry_run:
+        return {
+            "dry_run": True,
+            "total": len(plan.pages),
+            "warnings": plan.warnings,
+            "pages": [
+                {
+                    "title": page.title,
+                    "folder_path": " / ".join(page.folder_path),
+                    "attachments": len(page.attachments),
+                    "warnings": page.warnings,
+                }
+                for page in plan.pages
+            ],
+        }
+    db = request.app.state.deps.db
+    storage = LocalFileStorage()
+    limit_mb = get_settings().max_kb_attachment_mb
+    max_attachment_bytes = limit_mb * 1024 * 1024
+    is_zip = name.lower().endswith(".zip") and not folder_bundle
+    stored_keys: list[str] = []
+    root_folder_id: uuid.UUID | None = None
+    try:
+        async with db.session_factory() as session, session.begin():
+            repo = KbRepository()
+            if folder_id is not None:
+                await repo.require_folder(session, folder_id)
+            folder_cache: dict[tuple[str, ...], uuid.UUID | None] = {(): folder_id}
+            if is_zip:
+                stem = name.rsplit(".", 1)[0] if "." in name else name
+                root = await repo.create_folder(
+                    session, name=(f"Импорт {stem}").strip()[:120] or "Импорт",
+                    parent_id=folder_id,
+                )
+                root_folder_id = root.id
+                folder_cache = {(): root.id}
+            used_titles = set((await session.scalars(
+                select(func.lower(KbArticle.title)).where(KbArticle.deleted_at.is_(None))
+            )).all())
+
+            async def ensure_folder(path: tuple[str, ...]) -> uuid.UUID | None:
+                if path in folder_cache:
+                    return folder_cache[path]
+                parent = await ensure_folder(path[:-1])
+                folder = await repo.create_folder(
+                    session, name=path[-1][:120] or "Папка", parent_id=parent,
+                )
+                folder_cache[path] = folder.id
+                return folder.id
+
+            warnings = list(plan.warnings)
+            created = 0
+            skipped = 0
+            for page in plan.pages:
+                title = unique_import_title(page.title, used_titles)
+                body = page.body
+                page_warnings = list(page.warnings)
+                stored: list[tuple[uuid.UUID, str, str, int, str]] = []
+                replacements: dict[int, str] = {}
+                for index, item in enumerate(page.attachments):
+                    payload = await anyio.to_thread.run_sync(
+                        source.read_attachment, item.source_path, max_attachment_bytes,
+                    )
+                    if not payload:
+                        page_warnings.append(
+                            f"Вложение «{item.file_name}» пропущено: файл пустой "
+                            f"или больше {limit_mb} МБ."
+                        )
+                        replacements[index] = item.file_name.replace(" ", "_")
+                        continue
+                    try:
+                        key, size = await storage.save_stream(
+                            io.BytesIO(payload), max_bytes=max_attachment_bytes,
+                        )
+                    except FileStorageError as exc:
+                        raise ApiError(
+                            code="STORAGE_ERROR", message=str(exc), status_code=500,
+                        ) from exc
+                    stored_keys.append(key)
+                    attachment_id = uuid.uuid4()
+                    stored.append((
+                        attachment_id, item.file_name[:255],
+                        guess_attachment_mime(item.file_name), size, key,
+                    ))
+                    replacements[index] = f"attachment:{attachment_id}"
+                body, _ = replace_attachment_tokens(body, replacements)
+                body = body.strip()
+                if not body:
+                    skipped += 1
+                    page_warnings.append(
+                        f"Страница «{page.title}» пропущена: после очистки не осталось содержимого."
+                    )
+                    warnings.extend(page_warnings)
+                    for entry in stored:
+                        await storage.delete(entry[4])
+                        stored_keys.remove(entry[4])
+                    continue
+                page_folder = await ensure_folder(tuple(
+                    part.strip()[:120] or "Папка" for part in page.folder_path
+                ))
+                article = await repo.create(
+                    session, title=title, body=body, author=actor, folder_id=page_folder,
+                )
+                for attachment_id, attachment_name, mime, size, key in stored:
+                    session.add(KbAttachment(
+                        id=attachment_id, article_id=article.id,
+                        file_name=attachment_name, mime_type=mime, size_bytes=size,
+                        storage_key=key, created_by=actor.id,
+                    ))
+                created += 1
+                session.add(AuditLog(
+                    actor_type=AuditActorType.OPERATOR, actor_id=actor.id,
+                    action="kb.created", entity_type="kb_article", entity_id=article.id,
+                    details={"title": article.title, "imported_from": name},
+                ))
+                await _kb_event(session, "kb.article.updated", actor, article_id=article.id,
+                                reason="imported")
+                warnings.extend(page_warnings)
+            if root_folder_id is not None:
+                await _kb_event(session, "kb.folder.changed", actor, reason="imported")
+                session.add(AuditLog(
+                    actor_type=AuditActorType.OPERATOR, actor_id=actor.id,
+                    action="kb.imported", entity_type="kb_folder", entity_id=root_folder_id,
+                    details={"file": name, "created": created, "skipped": skipped},
+                ))
+    except BaseException:
+        for key in stored_keys:
+            with suppress(FileStorageError, OSError):
+                await storage.delete(key)
+        raise
+    return {
+        "dry_run": False,
+        "created": created,
+        "skipped": skipped,
+        "warnings": warnings,
+        "folder_id": str(root_folder_id) if root_folder_id else None,
+    }
 
 
 @router.put("/kb/{article_id}")
@@ -1354,30 +1768,225 @@ async def update_kb_article(
     request: Request,
     actor: Annotated[Operator, Depends(require_operator)],
 ) -> dict[str, object]:
+    """Text edits require the caller's live edit lock and, when sent, the
+    `expected_updated_at` the editor started from (optimistic check).
+    Folder-only moves and activity toggles are allowed without a lock
+    unless somebody else holds it."""
     db = request.app.state.deps.db
     async with db.session_factory() as session, session.begin():
-        article = await KbRepository().get(session, article_id)
-        if article is None:
-            raise ApiError("KB_NOT_FOUND", "Article was not found", status_code=404)
-        if payload.title is not None:
-            article.title = payload.title.strip()
-        if payload.body is not None:
-            article.body = payload.body.strip()
+        repo = KbRepository()
+        article = await _kb_locked_article(session, article_id)
+        content_edit = payload.title is not None or payload.body is not None
+        await _kb_require_editable(session, article_id, actor, own_lock=content_edit)
+        _kb_check_expected(article, payload.expected_updated_at)
+        previous = (article.title, article.body, article.folder_id)
+        title = payload.title.strip() if payload.title is not None else article.title
+        body = payload.body.strip() if payload.body is not None else article.body
+        if not title or not body:
+            raise ApiError("INVALID_ARTICLE", "Title and body are required", status_code=422)
+        folder_id = article.folder_id
+        if "folder_id" in payload.model_fields_set:
+            if payload.folder_id is not None:
+                await repo.require_folder(session, payload.folder_id)
+            folder_id = payload.folder_id
+        if (title, body) != previous[:2]:
+            await repo.push_version(session, article)
+        article.title, article.body, article.folder_id = title, body, folder_id
         if payload.is_active is not None:
             article.is_active = payload.is_active
-        if not article.title or not article.body:
-            raise ApiError("INVALID_ARTICLE", "Title and body are required", status_code=422)
         article.updated_by = actor.id
+        article.updated_at = datetime.now(UTC)
+        await session.flush()
         session.add(AuditLog(
             actor_type=AuditActorType.OPERATOR, actor_id=actor.id,
             action="kb.updated", entity_type="kb_article", entity_id=article.id,
             details={"title": article.title},
         ))
+        await _kb_event(session, "kb.article.updated", actor, article_id=article.id,
+                        reason="updated")
+        views = await _kb_views(session, [article], actor)
+    return views[0]
+
+
+@router.post("/kb/{article_id}/lock")
+async def lock_kb_article(
+    article_id: uuid.UUID,
+    request: Request,
+    actor: Annotated[Operator, Depends(require_operator)],
+) -> dict[str, object]:
+    """Acquire or renew (heartbeat) the edit lock: 10 minutes of inactivity."""
+    db = request.app.state.deps.db
+    async with db.session_factory() as session, session.begin():
+        await _kb_locked_article(session, article_id)
+        lock, acquired = await KbRepository().acquire_lock(session, article_id, actor.id)
+        if lock is None:
+            await _kb_require_editable(session, article_id, actor, own_lock=False)
+            raise ApiError("KB_LOCKED", "Заметку редактирует другой оператор", status_code=409)
+        names = await _operator_name_map(session, {actor.id})
+        view = _kb_lock_view(lock, names, actor.id)
+        if acquired and view is not None:
+            await _kb_event(session, "kb.article.locked", actor, article_id=article_id,
+                            lock={k: v for k, v in view.items() if k != "held_by_me"})
+    assert view is not None
+    return view
+
+
+@router.delete("/kb/{article_id}/lock", status_code=204)
+async def unlock_kb_article(
+    article_id: uuid.UUID,
+    request: Request,
+    actor: Annotated[Operator, Depends(require_operator)],
+) -> None:
+    db = request.app.state.deps.db
+    async with db.session_factory() as session, session.begin():
+        released = await KbRepository().release_lock(session, article_id, actor.id)
+        if released:
+            await _kb_event(session, "kb.article.unlocked", actor, article_id=article_id)
+
+
+@router.get("/kb/{article_id}/versions")
+async def list_kb_versions(
+    article_id: uuid.UUID,
+    request: Request,
+    _actor: Annotated[Operator, Depends(require_operator)],
+) -> dict[str, object]:
+    db = request.app.state.deps.db
+    async with db.session_factory() as session:
+        article = await KbRepository().get(session, article_id)
+        if article is None:
+            raise ApiError("KB_NOT_FOUND", "Article was not found", status_code=404)
+        versions = await KbRepository().list_versions(session, article_id)
         names = await _operator_name_map(
-            session,
-            {article.created_by, article.updated_by} - {None},  # type: ignore[arg-type]
+            session, {v.author_id for v in versions if v.author_id}
         )
-    return _kb_view(article, names)
+    return {
+        "versions": [
+            {
+                "version_id": str(version.id),
+                "title": version.title,
+                "body": version.body,
+                "folder_id": str(version.folder_id) if version.folder_id else None,
+                "author_name": names.get(version.author_id) if version.author_id else None,
+                "created_at": version.created_at.isoformat(),
+            }
+            for version in versions
+        ]
+    }
+
+
+@router.post("/kb/{article_id}/versions/{version_id}/restore")
+async def restore_kb_version(
+    article_id: uuid.UUID,
+    version_id: uuid.UUID,
+    request: Request,
+    actor: Annotated[Operator, Depends(require_operator)],
+    payload: KbVersionRestore | None = None,
+) -> dict[str, object]:
+    db = request.app.state.deps.db
+    async with db.session_factory() as session, session.begin():
+        repo = KbRepository()
+        article = await _kb_locked_article(session, article_id)
+        await _kb_require_editable(session, article_id, actor, own_lock=False)
+        _kb_check_expected(article, payload.expected_updated_at if payload else None)
+        version = await repo.get_version(session, article_id, version_id)
+        duplicate = await session.scalar(
+            select(KbArticle.id).where(
+                KbArticle.id != article_id,
+                KbArticle.deleted_at.is_(None),
+                func.lower(KbArticle.title) == version.title.lower(),
+            )
+        )
+        if duplicate is not None:
+            raise ApiError(
+                "KB_TITLE_TAKEN",
+                "Заметка с названием этой версии уже существует. Переименуйте её и повторите.",
+                status_code=409,
+            )
+        title, body, folder_id = version.title, version.body, version.folder_id
+        if folder_id is not None and await session.get(KbFolder, folder_id) is None:
+            folder_id = article.folder_id
+        restored_at = version.created_at
+        await session.delete(version)
+        await session.flush()
+        await repo.push_version(session, article)
+        article.title, article.body, article.folder_id = title, body, folder_id
+        article.updated_by = actor.id
+        article.updated_at = datetime.now(UTC)
+        await session.flush()
+        session.add(AuditLog(
+            actor_type=AuditActorType.OPERATOR, actor_id=actor.id,
+            action="kb.version_restored", entity_type="kb_article", entity_id=article.id,
+            details={"title": article.title, "version_created_at": restored_at.isoformat()},
+        ))
+        await _kb_event(session, "kb.article.updated", actor, article_id=article.id,
+                        reason="version_restored")
+        views = await _kb_views(session, [article], actor)
+    return views[0]
+
+
+@router.post("/kb/{article_id}/links", status_code=201)
+async def add_kb_link(
+    article_id: uuid.UUID,
+    payload: KbLinkWrite,
+    request: Request,
+    actor: Annotated[Operator, Depends(require_operator)],
+) -> dict[str, object]:
+    db = request.app.state.deps.db
+    async with db.session_factory() as session, session.begin():
+        repo = KbRepository()
+        source = await repo.get(session, article_id)
+        target = await repo.get(session, payload.target_id)
+        if source is None or source.deleted_at is not None:
+            raise ApiError("KB_NOT_FOUND", "Article was not found", status_code=404)
+        if target is None or target.deleted_at is not None:
+            raise ApiError("KB_NOT_FOUND", "Заметка назначения не найдена", status_code=404)
+        created = await repo.add_link(session, source, target, actor)
+        if created:
+            session.add(AuditLog(
+                actor_type=AuditActorType.OPERATOR, actor_id=actor.id,
+                action="kb.link_added", entity_type="kb_article", entity_id=source.id,
+                details={"title": source.title, "target_id": str(target.id)},
+            ))
+            await _kb_event(session, "kb.article.updated", actor, article_id=source.id,
+                            reason="link_added")
+        links = await repo.links_from(session, {source.id})
+    return {
+        "article_id": str(article_id),
+        "links": [str(item) for item in links.get(source.id, [])],
+        "created": created,
+    }
+
+
+@router.delete("/kb/{article_id}/links/{target_id}")
+async def remove_kb_link(
+    article_id: uuid.UUID,
+    target_id: uuid.UUID,
+    request: Request,
+    actor: Annotated[Operator, Depends(require_operator)],
+) -> dict[str, object]:
+    db = request.app.state.deps.db
+    async with db.session_factory() as session, session.begin():
+        repo = KbRepository()
+        source = await repo.get(session, article_id)
+        if source is None:
+            raise ApiError("KB_NOT_FOUND", "Article was not found", status_code=404)
+        removed = await repo.remove_link(session, article_id, target_id)
+        if not removed:
+            raise ApiError(
+                "KB_LINK_NOT_FOUND",
+                "Такой отдельной связи нет. Если ссылка написана в тексте заметки, "
+                "удалите её в редакторе.",
+                status_code=404,
+            )
+        session.add(AuditLog(
+            actor_type=AuditActorType.OPERATOR, actor_id=actor.id,
+            action="kb.link_removed", entity_type="kb_article", entity_id=article_id,
+            details={"title": source.title, "target_id": str(target_id)},
+        ))
+        await _kb_event(session, "kb.article.updated", actor, article_id=article_id,
+                        reason="link_removed")
+        links = await repo.links_from(session, {article_id})
+    return {"article_id": str(article_id), "links": [str(i) for i in links.get(article_id, [])]}
 
 
 @router.delete("/kb/{article_id}", status_code=204)
@@ -1394,12 +2003,15 @@ async def delete_kb_article(
         article = await KbRepository().get(session, article_id)
         if article is None or article.deleted_at is not None:
             raise ApiError("KB_NOT_FOUND", "Article was not found", status_code=404)
+        await _kb_require_editable(session, article_id, actor, own_lock=False)
         await KbRepository().soft_delete(session, article, actor)
+        await KbRepository().drop_lock(session, article_id)
         session.add(AuditLog(
             actor_type=AuditActorType.OPERATOR, actor_id=actor.id,
             action="kb.deleted", entity_type="kb_article", entity_id=article_id,
             details={"title": article.title},
         ))
+        await _kb_event(session, "kb.article.deleted", actor, article_id=article_id)
 
 
 @router.post("/kb/{article_id}/restore")
@@ -1416,14 +2028,12 @@ async def restore_kb_article(
         await KbRepository().restore(session, article)
         session.add(AuditLog(
             actor_type=AuditActorType.OPERATOR, actor_id=actor.id,
-            action=            "kb.restored", entity_type="kb_article", entity_id=article_id,
+            action="kb.restored", entity_type="kb_article", entity_id=article_id,
             details={"title": article.title},
         ))
-        names = await _operator_name_map(
-            session,
-            {article.created_by, article.updated_by} - {None},  # type: ignore[arg-type]
-        )
-    return _kb_view(article, names)
+        await _kb_event(session, "kb.article.restored", actor, article_id=article_id)
+        views = await _kb_views(session, [article], actor)
+    return views[0]
 
 
 @router.post("/kb/{article_id}/attachments")
@@ -1435,36 +2045,62 @@ async def upload_kb_attachment(
 ) -> dict[str, object]:
     """Owner (2026-11-26): files on KB articles — standalone chips and
     inline images via `attachment:<id>` markers in the body."""
-    content = await file.read()
-    if not content:
+    limit_mb = get_settings().max_kb_attachment_mb
+    max_bytes = limit_mb * 1024 * 1024
+
+    def too_large() -> ApiError:
+        return ApiError(
+            code="FILE_TOO_LARGE",
+            message=f"Размер файла превышает {limit_mb} МиБ",
+            status_code=413,
+            details={"max_size_bytes": max_bytes},
+        )
+
+    if file.size is not None and file.size > max_bytes:
+        raise too_large()
+    if file.size == 0:
         raise ApiError(code="EMPTY_FILE", message="Файл пустой", status_code=422)
     deps = request.app.state.deps
-    async with deps.db.session_factory() as session, session.begin():
-        article = await KbRepository().get(session, article_id)
-        if article is None or article.deleted_at is not None:
-            raise ApiError("KB_NOT_FOUND", "Article was not found", status_code=404)
-        try:
-            storage_key = await LocalFileStorage().save(content)
-        except FileStorageError as exc:
-            raise ApiError(
-                code="STORAGE_ERROR", message=str(exc), status_code=500
-            ) from exc
-        attachment = KbAttachment(
-            article_id=article.id,
-            file_name=(file.filename or "file")[:255],
-            mime_type=(file.content_type or "application/octet-stream")[:100],
-            size_bytes=len(content),
-            storage_key=storage_key,
-            created_by=actor.id,
-        )
-        session.add(attachment)
-        await session.flush()
-        session.add(AuditLog(
-            actor_type=AuditActorType.OPERATOR, actor_id=actor.id,
-            action="kb.attachment_added", entity_type="kb_article",
-            entity_id=article.id,
-            details={"file_name": attachment.file_name},
-        ))
+    storage = LocalFileStorage()
+    storage_key: str | None = None
+    try:
+        async with deps.db.session_factory() as session, session.begin():
+            article = await KbRepository().get(session, article_id)
+            if article is None or article.deleted_at is not None:
+                raise ApiError("KB_NOT_FOUND", "Article was not found", status_code=404)
+            try:
+                storage_key, size_bytes = await storage.save_stream(file.file, max_bytes=max_bytes)
+            except FileTooLargeError as exc:
+                raise too_large() from exc
+            except FileStorageError as exc:
+                raise ApiError(
+                    code="STORAGE_ERROR", message=str(exc), status_code=500
+                ) from exc
+            if not size_bytes:
+                raise ApiError(code="EMPTY_FILE", message="Файл пустой", status_code=422)
+            attachment = KbAttachment(
+                article_id=article.id,
+                file_name=(file.filename or "file")[:255],
+                mime_type=(file.content_type or "application/octet-stream")[:100],
+                size_bytes=size_bytes,
+                storage_key=storage_key,
+                created_by=actor.id,
+            )
+            session.add(attachment)
+            await session.flush()
+            session.add(AuditLog(
+                actor_type=AuditActorType.OPERATOR, actor_id=actor.id,
+                action="kb.attachment_added", entity_type="kb_article",
+                entity_id=article.id,
+                details={"file_name": attachment.file_name},
+            ))
+            await _kb_event(session, "kb.article.updated", actor, article_id=article.id,
+                            reason="attachment_added")
+    except BaseException:
+        if storage_key is not None:
+            with suppress(FileStorageError, OSError):
+                await storage.delete(storage_key)
+        raise
     return {
         "attachment_id": str(attachment.id),
         "file_name": attachment.file_name,
@@ -1508,11 +2144,7 @@ async def delete_kb_attachment(
 ) -> None:
     db = request.app.state.deps.db
     async with db.session_factory() as session, session.begin():
-        attachment = await session.get(KbAttachment, attachment_id)
-        if attachment is None:
-            raise ApiError("NOT_FOUND", "Attachment not found", status_code=404)
-        await LocalFileStorage().delete(attachment.storage_key)
-        await session.delete(attachment)
+        await KbRepository().delete_attachment(session, attachment_id)
 
 
 @router.get("/kb/{article_id}/history")
@@ -1542,6 +2174,7 @@ async def kb_article_history(
         "kb.updated": "Изменена",
         "kb.deleted": "Удалена",
         "kb.restored": "Восстановлена",
+        "kb.version_restored": "Восстановлена версия",
     }
     return {
         "events": [

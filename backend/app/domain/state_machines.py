@@ -35,6 +35,11 @@ class TicketTrigger(StrEnum):
     # D-043 (gateway trigger codes): the user's magic word confirmed the
     # problem is solved / asked for a human. AI acts, no message is published.
     AI_RESOLVED = "AI_RESOLVED"
+    # Owner request (2026-12-08): the follow-up "15+10" auto-close — the user
+    # stayed silent 15 min after the AI answer and 10 min after the "решена?"
+    # question. Same RESOLVED target as AI_RESOLVED, its own completion
+    # reason (ai_auto_resolved) so the metric stays transparent.
+    AI_AUTO_RESOLVED = "AI_AUTO_RESOLVED"
     AI_REQUESTED_HANDOFF = "AI_REQUESTED_HANDOFF"
     # Owner rule (2026-11-17): the 3-hour session timeout closes the ticket —
     # the dialog cannot outlive its session. No reopen; the user's next
@@ -59,6 +64,7 @@ _TICKET_TARGET: dict[TicketTrigger, str] = {
     TicketTrigger.OPERATOR_CLAIM: "OPEN",
     # Gateway trigger codes (D-043): user confirmed solved / asked for human.
     TicketTrigger.AI_RESOLVED: "RESOLVED",
+    TicketTrigger.AI_AUTO_RESOLVED: "RESOLVED",
     TicketTrigger.AI_REQUESTED_HANDOFF: "OPEN",
     # Session timeout (owner 2026-11-17): the dialog is closed wholesale.
     TicketTrigger.SESSION_TIMEOUT: "CLOSED",
@@ -110,6 +116,9 @@ _TICKET_ALLOWED_SOURCES: dict[TicketTrigger, frozenset[str]] = {
     ),
     # Trigger codes arrive while the gateway is processing this dialog.
     TicketTrigger.AI_RESOLVED: frozenset({"AI_PROCESSING"}),
+    # The follow-up auto-close fires from the worker sweep for a dialog that
+    # is still entirely in the AI stage.
+    TicketTrigger.AI_AUTO_RESOLVED: frozenset({"AI_PROCESSING"}),
     TicketTrigger.AI_REQUESTED_HANDOFF: frozenset({"AI_PROCESSING"}),
     # The session timeout reaches any non-terminal ticket (owner 2026-11-17);
     # RESOLVED/CLOSED are terminal and were closed with their own farewell.

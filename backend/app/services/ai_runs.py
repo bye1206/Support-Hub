@@ -19,8 +19,10 @@ AI). Unknown code-like answers are rendered as text (see triggers.py).
 import asyncio
 import logging
 import uuid
-from typing import Protocol
+from datetime import UTC, datetime, timedelta
+from typing import Any, Protocol
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import get_settings
@@ -39,19 +41,38 @@ from app.models import (
     Conversation,
     DialogMode,
     HandoffReason,
+    HelpedOffer,
     Message,
     MessageAuthorType,
+    MessageDeliveryState,
+    OutboxEvent,
     Ticket,
+    TicketStatus,
 )
 from app.repositories.ai_runs import AiHandoffRepository, AiRunRepository
 from app.repositories.conversations import ConversationRepository
 from app.repositories.messages import MessageRepository
+from app.repositories.tags import TagRepository
 from app.repositories.tickets import TicketRepository
 from app.services.audit import AuditService
+from app.services.helped_buttons import register_offer
 from app.services.messages import MessageService
+from app.services.outbox import OutboxService
 from app.services.tickets import TicketService
 
 logger = logging.getLogger(__name__)
+
+AI_ERROR_TEXT = (
+    "Не удалось подготовить ответ. Попробуйте написать ещё раз "
+    "или обратитесь к специалисту."
+)
+
+RUN_STALE_AFTER = timedelta(minutes=5)
+
+HANDOFF_QUEUED_TEXT = (
+    "Сейчас нет свободных специалистов. Ваше обращение в очереди — "
+    "подключим специалиста, как только он освободится"
+)
 
 
 class GatewayProtocol(Protocol):
@@ -81,6 +102,8 @@ class AiRunService:
         messages: MessageRepository | None = None,
         message_service: MessageService | None = None,
         tickets: TicketRepository | None = None,
+        tags: TagRepository | None = None,
+        indicator_sender: Any = None,
     ) -> None:
         self._gateway = gateway
         self._runs = runs or AiRunRepository()
@@ -89,6 +112,8 @@ class AiRunService:
         self._messages = messages or MessageRepository()
         self._message_service = message_service or MessageService()
         self._tickets = tickets or TicketRepository()
+        self._tags = tags or TagRepository()
+        self._indicator_sender = indicator_sender
 
     # --- registration -------------------------------------------------
 
@@ -136,6 +161,33 @@ class AiRunService:
             await session.commit()
             return conversation.id
 
+    async def recover_stale_runs(
+        self, session_factory: async_sessionmaker[AsyncSession], *, limit: int = 10
+    ) -> int:
+        async with session_factory() as session:
+            stale = await self._runs.stale_running(
+                session, older_than=datetime.now(UTC) - RUN_STALE_AFTER, limit=limit
+            )
+            for run in stale:
+                await self._runs.mark_failed(
+                    session, run, error="AI run exceeded recovery deadline"
+                )
+                await self._queue_indicator_cleanup(
+                    session, run.id, run.indicator_post_id, text=AI_ERROR_TEXT
+                )
+            await session.commit()
+        async with session_factory() as session:
+            orphaned = await self._runs.terminal_indicators_without_cleanup(
+                session, limit=limit
+            )
+            for run in orphaned:
+                await self._queue_indicator_cleanup(
+                    session, run.id, run.indicator_post_id,
+                    text=AI_ERROR_TEXT if run.status == AiRunStatus.FAILED else None,
+                )
+            await session.commit()
+        return len(stale)
+
     # --- processing ---------------------------------------------------
 
     async def process_pending(
@@ -173,6 +225,17 @@ class AiRunService:
     ) -> int:
         # Tx 1: claim the run and gather everything the call needs.
         async with session_factory() as session:
+            await session.execute(
+                select(Conversation.id).where(Conversation.id == conversation_id).with_for_update()
+            )
+            running = await session.scalar(
+                select(AiProcessingRun.id).where(
+                    AiProcessingRun.conversation_id == conversation_id,
+                    AiProcessingRun.status == AiRunStatus.RUNNING,
+                ).limit(1)
+            )
+            if running is not None:
+                return 0
             run = await self._runs.claim_next_pending(
                 session, conversation_id=conversation_id
             )
@@ -190,6 +253,23 @@ class AiRunService:
             # Owner request (2026-11-19): the gateway is text-only; an
             # attachment-only message still needs a non-empty query.
             query = input_message.text
+            helped_no = False
+            post_id = input_message.external_post_id or ""
+            if post_id.startswith("helped:no:"):
+                offer_id = post_id.removeprefix("helped:no:")
+                try:
+                    parsed_offer_id = uuid.UUID(offer_id)
+                    if str(parsed_offer_id) == offer_id:
+                        offer = await session.get(HelpedOffer, parsed_offer_id)
+                        helped_no = bool(
+                            offer is not None
+                            and offer.choice == "no"
+                            and offer.conversation_id == conversation_id
+                        )
+                except ValueError:
+                    pass
+            if helped_no:
+                query = "__helped_no__"
             if not query.strip():
                 from app.repositories.attachments import AttachmentRepository
 
@@ -202,6 +282,37 @@ class AiRunService:
             run_id = run.id
             await session.commit()
 
+        if helped_no and cached_chat_id is None:
+            await self._fail_run_quietly(session_factory, run_id, "Helped NO has no gateway chat")
+            logger.warning("Helped NO without gateway chat: conversation=%s", conversation_id)
+            return 1
+        if self._indicator_sender is not None:
+            try:
+                post_id = await self._indicator_sender.send_processing_indicator(
+                    str(conversation_id), session_factory
+                )
+                try:
+                    async with session_factory() as session:
+                        run = await session.scalar(
+                            select(AiProcessingRun).where(AiProcessingRun.id == run_id)
+                            .with_for_update()
+                        )
+                        if run is not None and run.status == AiRunStatus.RUNNING:
+                            run.indicator_post_id = post_id
+                        else:
+                            await self._queue_indicator_cleanup(session, run_id, post_id)
+                        await session.commit()
+                except Exception:
+                    logger.exception("AI indicator post ID could not be saved: run=%s", run_id)
+                    try:
+                        await self._indicator_sender.remove_processing_indicator(post_id)
+                    except Exception:
+                        logger.exception("AI indicator removal failed: post=%s", post_id)
+            except Exception:
+                logger.warning(
+                    "AI indicator unavailable: conversation=%s",
+                    conversation_id, exc_info=True,
+                )
         gateway = self._gateway or build_gateway_from_settings()
         # Outside tx: no idempotency on their side, no retries (D-043).
         try:
@@ -219,6 +330,9 @@ class AiRunService:
                 run = await self._runs.get(session, run_id)
                 if run is not None and run.status == AiRunStatus.RUNNING:
                     await self._runs.mark_failed(session, run, error=str(exc))
+                    await self._queue_indicator_cleanup(
+                        session, run.id, run.indicator_post_id, text=AI_ERROR_TEXT
+                    )
                     await session.commit()
             logger.warning(
                 "AI run failed (no retry, D-043): conversation=%s error=%s",
@@ -253,6 +367,9 @@ class AiRunService:
                 run = await self._runs.get(session, run_id)
                 if run is not None and run.status == AiRunStatus.RUNNING:
                     await self._runs.mark_failed(session, run, error=error)
+                    await self._queue_indicator_cleanup(
+                        session, run.id, run.indicator_post_id, text=AI_ERROR_TEXT
+                    )
                     await session.commit()
         except Exception:
             logger.exception("Failed to mark run %s FAILED", run_id)
@@ -266,13 +383,21 @@ class AiRunService:
         chat_id: int,
     ) -> None:
         """Apply the finished gateway answer in one transaction."""
-        run = await self._runs.get(session, run_id)
+        run = await session.scalar(
+            select(AiProcessingRun).where(AiProcessingRun.id == run_id).with_for_update()
+        )
         if run is None or run.status != AiRunStatus.RUNNING:
-            return  # cancelled/failed elsewhere - nothing to publish
+            return
         conversation = await self._conversations.get(session, run.conversation_id)
-        if conversation is None or conversation.mode != DialogMode.AI_ACTIVE:
-            # The dialog left AI mode while we waited (operator/close, D-014).
+        ticket = await self._require_ticket(session, run.conversation_id)
+        await session.refresh(ticket, with_for_update=True)
+        if (
+            conversation is None
+            or conversation.mode != DialogMode.AI_ACTIVE
+            or ticket.status != TicketStatus.AI_PROCESSING
+        ):
             await self._runs.mark_cancelled(session, run)
+            await self._queue_indicator_cleanup(session, run.id, run.indicator_post_id)
             return
         # Cache the gateway chat id on the dialog (one dialog = one chat).
         if conversation.ai_chat_id is None:
@@ -280,32 +405,78 @@ class AiRunService:
                 session, conversation.id, chat_id=chat_id
             )
 
+        # v1.2 (2026-12): the orchestrator's recognized services become
+        # ticket tags — for EVERY outcome (answer / resolved / operator),
+        # applied in this same transaction before the trigger handling.
+        if answer.services:
+            ticket = await self._require_ticket(session, conversation.id)
+            await self._apply_service_tags(session, ticket, answer.services)
+
         trigger = detect_trigger(answer.answer)
         if trigger == TriggerKind.RESOLVED:
             await self._apply_resolved(session, run, conversation, chat_id)
+            await self._queue_indicator_cleanup(session, run.id, run.indicator_post_id)
             return
         if trigger == TriggerKind.OPERATOR:
             try:
-                await self._apply_handoff(session, run, conversation, chat_id)
+                async with session.begin_nested():
+                    await self._apply_handoff(session, run, conversation, chat_id)
             except StateConflict:
-                # The operator claimed the dialog while we waited (D-014).
-                await session.rollback()
+                await session.refresh(run)
                 await self._runs.mark_cancelled(session, run)
+            await self._queue_indicator_cleanup(session, run.id, run.indicator_post_id)
             return
 
         # Normal answer: publish as an AI message (FSM AI_REPLY -> OPEN).
         try:
             result = await self._message_service.publish_ai_answer(
-                session, conversation_id=conversation.id, text=answer.answer
+                session, conversation_id=conversation.id, text=answer.answer,
+                helped_buttons=answer.buttons, indicator_post_id=run.indicator_post_id,
             )
         except TransitionNotAllowed:
             await self._runs.mark_cancelled(session, run)
+            await self._queue_indicator_cleanup(session, run.id, run.indicator_post_id)
             return
+        if answer.buttons:
+            await register_offer(
+                session, message_id=result.message.id, ticket_id=result.ticket.id,
+                conversation_id=conversation.id,
+            )
         await self._runs.mark_succeeded(
             session,
             run,
             response_message_id=result.message.id,
             external_chat_id=chat_id,
+        )
+        # Owner (2026-12-08): arm the follow-up "15+10" silence timers. The
+        # anchor is the USER's message time (the orchestrator's doc §4.1b —
+        # NOT the answer time): 15 minutes of silence since the user last
+        # spoke, then the "решена?" prompt, 10 more minutes -> auto-close.
+        input_message = await self._messages.get(session, run.input_message_id)
+        if input_message is not None:
+            settings = get_settings()
+            question_at = input_message.created_at + timedelta(
+                seconds=settings.ai_followup_question_seconds
+            )
+            await self._conversations.set_followup_schedule(
+                session,
+                conversation.id,
+                question_at=question_at,
+                close_at=question_at + timedelta(
+                    seconds=settings.ai_followup_close_seconds
+                ),
+            )
+
+    async def _queue_indicator_cleanup(
+        self, session: AsyncSession, run_id: uuid.UUID, post_id: str | None,
+        *, text: str | None = None,
+    ) -> None:
+        if not post_id:
+            return
+        await OutboxService().register(
+            session, event_type="tag.indicator_cleanup", aggregate_type="ai_run",
+            aggregate_id=run_id, idempotency_key=f"tag.indicator_cleanup:{run_id}",
+            payload={"post_id": post_id, "text": text},
         )
 
     async def _apply_resolved(
@@ -333,6 +504,8 @@ class AiRunService:
         await self._runs.cancel_pending_for_conversation(
             session, conversation_id=conversation.id
         )
+        # The dialog left the AI stage (resolved / handoff): no follow-up.
+        await self._conversations.clear_followup(session, conversation.id)
         await self._runs.mark_succeeded(
             session,
             run,
@@ -401,9 +574,12 @@ class AiRunService:
         # Owner flow step 9 (2026-11-13): the handed-off ticket goes to a free
         # operator right away; if everyone is at capacity it waits unassigned.
         await TicketService().route_unassigned(session)
+        await self._notify_handoff_queued(session, conversation, ticket)
         await self._runs.cancel_pending_for_conversation(
             session, conversation_id=conversation.id
         )
+        # The dialog left the AI stage (handoff): no follow-up timers.
+        await self._conversations.clear_followup(session, conversation.id)
         await self._runs.mark_succeeded(
             session,
             run,
@@ -414,6 +590,64 @@ class AiRunService:
             session, conversation.id, action="ai.handoff_requested", run_id=run.id
         )
 
+    async def _notify_handoff_queued(
+        self,
+        session: AsyncSession,
+        conversation: Conversation,
+        ticket: Ticket,
+    ) -> None:
+        await session.flush()
+        await session.refresh(ticket)
+        await session.refresh(conversation)
+        if (
+            ticket.assignee_id is not None
+            or ticket.status != TicketStatus.OPEN
+            or conversation.mode != DialogMode.HUMAN_PENDING
+        ):
+            return
+        conversation_id = conversation.id
+        key = f"ai.handoff_queued:{conversation_id}"
+        already = await session.scalar(
+            select(OutboxEvent.id).where(OutboxEvent.idempotency_key == key)
+        )
+        if already is not None:
+            return
+        async with session.begin_nested() as savepoint:
+            sequence = await self._conversations.allocate_sequence(session, conversation_id)
+            message = await self._messages.create(
+                session,
+                conversation_id=conversation_id,
+                sequence_no=sequence,
+                author_type=MessageAuthorType.SYSTEM,
+                delivery_state=MessageDeliveryState.DELIVERED,
+                text=HANDOFF_QUEUED_TEXT,
+            )
+            event = await OutboxService().register(
+                session,
+                event_type="message.outbound",
+                aggregate_type="message",
+                aggregate_id=message.id,
+                idempotency_key=key,
+                payload={
+                    "message_id": str(message.id),
+                    "conversation_id": str(conversation_id),
+                    "text": HANDOFF_QUEUED_TEXT,
+                },
+            )
+            if event is None:
+                await savepoint.rollback()
+            else:
+                await AuditService().log(
+                    session,
+                    actor_type=AuditActorType.SYSTEM,
+                    action="message.created",
+                    entity_type="message",
+                    entity_id=message.id,
+                    details={"conversation_id": str(conversation_id)},
+                )
+        if event is None:
+            await session.refresh(conversation)
+
     async def _require_ticket(
         self, session: AsyncSession, conversation_id: uuid.UUID
     ) -> Ticket:
@@ -421,6 +655,41 @@ class AiRunService:
         if ticket is None:
             raise ValueError(f"No ticket for conversation {conversation_id}")
         return ticket
+
+    async def _apply_service_tags(
+        self,
+        session: AsyncSession,
+        ticket: Ticket,
+        services: tuple[str, ...],
+    ) -> None:
+        """Map the orchestrator's service groups to ticket tags (v1.2).
+
+        Tag names ARE the group names (1:1, no dictionary on our side);
+        get_or_create by case-insensitive name, idempotent — a repeated
+        group never duplicates the link. Caller's transaction."""
+        linked_ids = {
+            t.id for t in await self._tags.list_for_ticket(session, ticket.id)
+        }
+        for name in services:
+            try:
+                tag = await self._tags.get_or_create_by_name(session, name=name)
+            except ValueError:
+                # An operator deactivated this tag; skip without failing
+                # the whole answer.
+                logger.warning("Gateway service tag is inactive: %s", name)
+                continue
+            if tag.id in linked_ids:
+                continue
+            await self._tags.link(session, ticket_id=ticket.id, tag=tag)
+            linked_ids.add(tag.id)
+            await AuditService().log(
+                session,
+                actor_type=AuditActorType.AI,
+                action="ticket.tag_added",
+                entity_type="ticket",
+                entity_id=ticket.id,
+                details={"source": "gateway", "tag_name": tag.name},
+            )
 
     async def _audit_handoff_or_resolve(
         self,

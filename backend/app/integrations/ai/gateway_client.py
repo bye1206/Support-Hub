@@ -2,7 +2,7 @@
 
 Synchronous HTTP, no callbacks (the old callback design is obsolete):
 - POST /api/v1/chat            -> 201 {"id": <int chat_id>, ...}
-- POST /api/v1/message/{chat}  -> 201 {"answer": <markdown>, ...}
+- POST /api/v1/message/{chat}  -> 201 {"answer": <markdown>, "services": [...]}
 Headers on every request: X-API-Key (project key), X-User-Id (end-user ref).
 The gateway keeps its own context: we send ONLY `query`, never history.
 No idempotency on their side: retried POSTs create NEW gateway messages, so
@@ -50,6 +50,41 @@ class GatewayRejected(GatewayError):
 @dataclass(frozen=True)
 class GatewayAnswer:
     answer: str  # markdown text from the gateway (or a trigger code)
+    # v1.2 (2026-12): service groups recognized by the orchestrator's
+    # pre-processing, on every message answer (trigger codes included).
+    # They are mapped to ticket tags on OUR side (never sent by us).
+    services: tuple[str, ...] = ()
+    buttons: bool = False
+
+
+# Tag names are String(100) (tags.name); anything longer cannot become a tag.
+MAX_SERVICE_NAME_LENGTH = 100
+
+
+def parse_services(raw: Any) -> tuple[str, ...]:
+    """Normalize the orchestrator's `services` field defensively.
+
+    The confirmed contract always carries the field (0..N strings, empty
+    array when nothing was recognized), but a malformed value must never
+    break the answer processing: non-list -> (), non-strings/empty/overlong
+    items are dropped, duplicates are collapsed case-insensitively
+    (first occurrence wins, order preserved)."""
+    if not isinstance(raw, list):
+        return ()
+    seen: set[str] = set()
+    services: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        name = item.strip()
+        if not name or len(name) > MAX_SERVICE_NAME_LENGTH:
+            continue
+        key = name.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        services.append(name)
+    return tuple(services)
 
 
 class AssistantGatewayClient:
@@ -88,7 +123,11 @@ class AssistantGatewayClient:
             json={"query": query},
             ok_statuses=(200, 201),
         )
-        return GatewayAnswer(answer=str(data["answer"]))
+        return GatewayAnswer(
+            answer=str(data["answer"]),
+            services=parse_services(data.get("services")),
+            buttons=data.get("buttons") is True,
+        )
 
     async def aclose(self) -> None:
         await self._client.aclose()

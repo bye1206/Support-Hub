@@ -5,6 +5,7 @@ authentication and one service call. The transaction belongs to
 MessageService (unit_of_work); this module only opens the session.
 """
 
+import asyncio
 import base64
 import hmac
 import json
@@ -23,6 +24,7 @@ from app.integrations.tag.schemas import TagMessageIn
 from app.repositories.attachments import AttachmentRepository
 from app.repositories.channels import ChannelRepository
 from app.repositories.tickets import TicketRepository
+from app.services.helped_buttons import consume_offer, sign_helped_offer
 from app.services.messages import IncomingFile, MessageService
 from app.services.ratings import RatingService
 
@@ -88,7 +90,8 @@ async def _resolve_incoming_files(event: TagMessageIn) -> list[IncomingFile]:
             )
         elif file.url:
             try:
-                async with httpx.AsyncClient(timeout=30.0) as client:
+                # 120 s: large videos (owner diagnostic 2026-12-08).
+                async with httpx.AsyncClient(timeout=120.0) as client:
                     response = await client.get(file.url)
                     response.raise_for_status()
             except httpx.HTTPError as exc:
@@ -215,6 +218,59 @@ async def bot_download_attachment(
     )
 
 
+class HelpedButtonContext(BaseModel):
+    message_id: uuid.UUID
+    choice: str
+
+
+@router.post("/helped")
+async def helped_button(request: Request, signature: str = "") -> dict:
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            return {}
+        context = HelpedButtonContext.model_validate(body.get("context"))
+    except Exception:
+        return {}
+    expected = sign_helped_offer(context.message_id, get_settings().bot_webhook_token)
+    if not signature or not hmac.compare_digest(signature, expected):
+        raise ApiError(
+            code="SERVICE_UNAUTHORIZED",
+            message="Invalid or missing helped offer signature",
+            status_code=401,
+        )
+    if context.choice not in ("yes", "no"):
+        return {}
+    user_id = body.get("user_id")
+    channel_id = body.get("channel_id")
+    post_id = body.get("post_id")
+    if not isinstance(user_id, str) or not isinstance(channel_id, str):
+        return {}
+    deps = request.app.state.deps
+    async with deps.db.session_factory() as session:
+        result = await consume_offer(
+            session, message_id=context.message_id, choice=context.choice,
+            external_user_id=user_id, external_channel_id=channel_id,
+            callback_post_id=post_id if isinstance(post_id, str) else None,
+        )
+    if result.accepted and result.post_id and result.answer_text is not None:
+        sender = None
+        try:
+            sender = TagDirectSender(get_settings())
+            await asyncio.wait_for(
+                sender.replace_post_card(result.post_id, result.answer_text), timeout=1.5
+            )
+        except Exception:
+            pass
+        finally:
+            if sender is not None:
+                try:
+                    await asyncio.wait_for(sender.aclose(), timeout=0.5)
+                except Exception:
+                    pass
+    return {}
+
+
 class RatingButtonContext(BaseModel):
     """The context Mattermost echoes back when a rating button is clicked."""
 
@@ -230,7 +286,7 @@ async def rating_button(
 ) -> dict:
     """Mattermost interactive-button callback (owner request, 2026-11-19).
 
-    The five buttons (5..1) on the closure note post here with the button
+    The five buttons (1..5) on the closure note post here with the button
     context. Auth mirrors the attachment download: shared secret as a
     query param or Bearer. The thanks / review-request note is delivered
     through our own outbox pipeline, so the response body stays empty.

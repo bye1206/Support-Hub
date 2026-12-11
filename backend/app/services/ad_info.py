@@ -52,25 +52,50 @@ def _persistable_card(card: dict[str, Any]) -> dict[str, Any]:
 # (bind + search + thumbnailPhoto, up to 10 s on a slow AD). Photos change
 # rarely — same policy as the card cache: serve a copy younger than the TTL.
 _PHOTO_CACHE: dict[str, tuple[float, bytes | None]] = {}
+_PHOTO_CACHE_BYTES = 0
 _PHOTO_CACHE_TTL_SECONDS = 3600.0
-_PHOTO_CACHE_MAX_ENTRIES = 512
+_PHOTO_CACHE_MAX_ENTRIES = 256
+_PHOTO_CACHE_MAX_BYTES = 32 * 1024 * 1024
+
+
+def _photo_bytes(photo: bytes | None) -> int:
+    return len(photo) if photo is not None else 0
+
+
+def _evict_photo(key: str) -> None:
+    global _PHOTO_CACHE_BYTES
+    entry = _PHOTO_CACHE.pop(key, None)
+    if entry is not None:
+        _PHOTO_CACHE_BYTES -= _photo_bytes(entry[1])
 
 
 def _cached_photo(login: str) -> tuple[bytes | None, bool]:
-    entry = _PHOTO_CACHE.get(login.lower())
+    key = login.lower()
+    entry = _PHOTO_CACHE.get(key)
     if entry is None:
         return None, False
     stored_at, photo = entry
     if time.monotonic() - stored_at > _PHOTO_CACHE_TTL_SECONDS:
-        _PHOTO_CACHE.pop(login.lower(), None)
+        _evict_photo(key)
         return None, False
+    _PHOTO_CACHE[key] = _PHOTO_CACHE.pop(key)
     return photo, True
 
 
 def _store_photo(login: str, photo: bytes | None) -> None:
-    if len(_PHOTO_CACHE) >= _PHOTO_CACHE_MAX_ENTRIES:
-        _PHOTO_CACHE.clear()  # small self-healing cache, no LRU machinery
-    _PHOTO_CACHE[login.lower()] = (time.monotonic(), photo)
+    global _PHOTO_CACHE_BYTES
+    key = login.lower()
+    _evict_photo(key)
+    size = _photo_bytes(photo)
+    if size > _PHOTO_CACHE_MAX_BYTES:
+        return
+    while _PHOTO_CACHE and (
+        len(_PHOTO_CACHE) >= _PHOTO_CACHE_MAX_ENTRIES
+        or _PHOTO_CACHE_BYTES + size > _PHOTO_CACHE_MAX_BYTES
+    ):
+        _evict_photo(next(iter(_PHOTO_CACHE)))
+    _PHOTO_CACHE[key] = (time.monotonic(), photo)
+    _PHOTO_CACHE_BYTES += size
 
 # Perf (2026-11-17): a login that does NOT exist in AD used to trigger a
 # fresh LDAP walk on every /ad/user call (each up to the 30 s search
@@ -78,18 +103,27 @@ def _store_photo(login: str, photo: bytes | None) -> None:
 # visible within that window.
 _AD_MISS_CACHE: dict[str, float] = {}
 _AD_MISS_TTL_SECONDS = 600.0
-_AD_MISS_MAX_ENTRIES = 1024
+_AD_MISS_MAX_ENTRIES = 256
 
 
 def _recently_missed(login: str) -> bool:
-    stored = _AD_MISS_CACHE.get(login.lower())
-    return stored is not None and time.monotonic() - stored < _AD_MISS_TTL_SECONDS
+    key = login.lower()
+    stored = _AD_MISS_CACHE.get(key)
+    if stored is None:
+        return False
+    if time.monotonic() - stored >= _AD_MISS_TTL_SECONDS:
+        _AD_MISS_CACHE.pop(key, None)
+        return False
+    _AD_MISS_CACHE[key] = _AD_MISS_CACHE.pop(key)
+    return True
 
 
 def _mark_miss(login: str) -> None:
-    if len(_AD_MISS_CACHE) >= _AD_MISS_MAX_ENTRIES:
-        _AD_MISS_CACHE.clear()
-    _AD_MISS_CACHE[login.lower()] = time.monotonic()
+    key = login.lower()
+    _AD_MISS_CACHE.pop(key, None)
+    _AD_MISS_CACHE[key] = time.monotonic()
+    while len(_AD_MISS_CACHE) > _AD_MISS_MAX_ENTRIES:
+        _AD_MISS_CACHE.pop(next(iter(_AD_MISS_CACHE)))
 
 
 class AdInfoService:

@@ -65,6 +65,20 @@ class Conversation(UuidPkMixin, TimestampMixin, Base):
     # Gateway (RAG Assistant Gateway) chat id for this dialog, D-043. One
     # dialog = one gateway chat: the gateway keeps its own context there.
     ai_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # AI-stage follow-up "15+10" (owner request 2026-12-08): the silence
+    # deadlines are PERSISTED (the orchestrator's lesson — in-memory timers
+    # die on restart). question_at = the USER's message time + 15 min (the
+    # anchor is user activity, not the answer time), close_at =
+    # question_at + 10 min, question_sent_at marks the "решена?" phase done.
+    ai_followup_question_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    ai_followup_close_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    ai_followup_question_sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 class ConversationSession(UuidPkMixin, TimestampMixin, Base):

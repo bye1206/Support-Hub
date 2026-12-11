@@ -16,7 +16,18 @@ from app.config import get_settings
 from app.infra.container import Dependencies
 from app.infra.db import DatabaseClient
 from app.main import create_app
-from app.models import Channel, Conversation, Message, Ticket, TicketStatus
+from app.models import (
+    Channel,
+    Conversation,
+    HelpedOffer,
+    Message,
+    MessageAuthorType,
+    OutboxEvent,
+    Ticket,
+    TicketStatus,
+)
+from app.services.helped_buttons import record_offer_post, register_offer, sign_helped_offer
+from app.services.messages import MessageService
 from tests.conftest import TEST_DB_URL
 from tests.fakes import FakeProbe
 
@@ -66,6 +77,207 @@ def payload(**overrides: object) -> dict:
     )
     base.update(overrides)
     return base
+
+
+def create_helped_offer(client: TestClient, *, post_id: str | None = None) -> tuple[str, str]:
+    incoming = client.post(
+        "/api/v1/integrations/tag/messages", json=payload(file_ids=[]), headers=headers()
+    )
+    assert incoming.status_code == 200
+    conversation_id = incoming.json()["conversation_id"]
+    ticket_id = incoming.json()["ticket_id"]
+
+    async def setup() -> str:
+        import uuid
+
+        engine = create_async_engine(TEST_DB_URL)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with factory() as session:
+                answer = await MessageService().add_ai_reply(
+                    session, conversation_id=uuid.UUID(conversation_id), text="Готовый ответ"
+                )
+                async with session.begin():
+                    await register_offer(
+                        session, message_id=answer.message.id,
+                        ticket_id=uuid.UUID(ticket_id),
+                        conversation_id=uuid.UUID(conversation_id),
+                    )
+                    if post_id:
+                        await record_offer_post(
+                            session, message_id=answer.message.id, post_id=post_id
+                        )
+                return str(answer.message.id)
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(setup()), ticket_id
+
+
+def helped_url(message_id: str) -> str:
+    return (
+        "/api/v1/integrations/tag/helped?signature="
+        f"{sign_helped_offer(message_id, TOKEN)}"
+    )
+
+
+def test_helped_yes_resolves_once(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    message_id, ticket_id = create_helped_offer(client, post_id="answer-post")
+    edits: list[tuple[str, str]] = []
+
+    async def replace(_self, post: str, text: str) -> None:
+        edits.append((post, text))
+
+    async def close(_self) -> None:
+        pass
+
+    monkeypatch.setattr("app.api.tag_ingress.TagDirectSender.replace_post_card", replace)
+    monkeypatch.setattr("app.api.tag_ingress.TagDirectSender.aclose", close)
+    url = helped_url(message_id)
+    click = dict(
+        context={"message_id": message_id, "choice": "yes"},
+        user_id="tag-user-9", channel_id="chan-1", post_id="answer-post",
+    )
+    assert client.post("/api/v1/integrations/tag/helped", json=click).status_code == 401
+    assert client.post(
+        "/api/v1/integrations/tag/helped", json=click, headers=headers()
+    ).status_code == 401
+    assert client.post(
+        "/api/v1/integrations/tag/helped?token=" + TOKEN, json=click
+    ).status_code == 401
+    assert client.post(
+        "/api/v1/integrations/tag/helped?signature=wrong", json=click
+    ).status_code == 401
+    assert client.post(
+        "/api/v1/integrations/tag/helped?signature=" + TOKEN, json=click
+    ).status_code == 401
+    assert client.post(url, json={**click, "post_id": "wrong-post"}).status_code == 200
+    assert client.post(
+        url, json={k: v for k, v in click.items() if k != "post_id"}
+    ).status_code == 200
+    assert client.post(url, json={**click, "user_id": "intruder"}).status_code == 200
+    assert client.post(url, json={**click, "channel_id": "wrong"}).status_code == 200
+    assert edits == []
+    assert client.post(url, json=click).status_code == 200
+    click["context"]["choice"] = "no"
+    assert client.post(url, json=click).status_code == 200
+    assert edits == [("answer-post", "Готовый ответ")]
+
+    async def check() -> None:
+        import uuid
+
+        engine = create_async_engine(TEST_DB_URL)
+        try:
+            async with async_sessionmaker(engine)() as session:
+                offer = await session.get(HelpedOffer, uuid.UUID(message_id))
+                ticket = await session.get(Ticket, uuid.UUID(ticket_id))
+                events = list((await session.scalars(select(OutboxEvent).where(
+                    OutboxEvent.event_type == "ai.helped_yes"
+                ))).all())
+                assert offer.choice == "yes"
+                assert ticket.status == TicketStatus.RESOLVED
+                assert len(events) == 1
+                assert events[0].payload["offer_message_id"] == message_id
+                card_events = list((await session.scalars(select(OutboxEvent).where(
+                    OutboxEvent.event_type == "tag.helped_card_clear"
+                ))).all())
+                assert len(card_events) == 1
+                assert card_events[0].payload["post_id"] == "answer-post"
+                assert len((await session.scalars(select(Message).where(
+                    Message.author_type == MessageAuthorType.USER
+                ))).all()) == 1
+        finally:
+            await engine.dispose()
+
+    asyncio.run(check())
+
+
+def test_helped_no_creates_user_message_and_rejects_stale(client: TestClient) -> None:
+    message_id, _ = create_helped_offer(client, post_id="answer-post")
+    url = helped_url(message_id)
+    click = dict(context={"message_id": message_id, "choice": "no"},
+                  user_id="tag-user-9", channel_id="chan-1", post_id="answer-post")
+    assert client.post(url, json={**click, "user_id": "intruder"}).status_code == 200
+    assert client.post(url, json={**click, "channel_id": "wrong"}).status_code == 200
+    assert client.post(url, json={**click, "post_id": "untrusted-post"}).status_code == 200
+    assert client.post(url, json=click).status_code == 200
+    assert client.post(url, json=click).status_code == 200
+
+    async def check() -> None:
+        import uuid
+
+        engine = create_async_engine(TEST_DB_URL)
+        try:
+            async with async_sessionmaker(engine)() as session:
+                offer = await session.get(HelpedOffer, uuid.UUID(message_id))
+                rows = list((await session.scalars(select(Message).where(
+                    Message.external_post_id == f"helped:no:{message_id}"
+                ))).all())
+                assert offer.choice == "no"
+                assert len(rows) == 1
+                assert rows[0].text == "Нет"
+                assert (await session.scalar(select(OutboxEvent.id).where(
+                    OutboxEvent.aggregate_id == rows[0].id,
+                    OutboxEvent.event_type == "message.user_received",
+                ))) is not None
+        finally:
+            await engine.dispose()
+
+    asyncio.run(check())
+
+
+def test_helped_rejects_offer_without_recorded_post(client: TestClient) -> None:
+    message_id, ticket_id = create_helped_offer(client)
+    click = dict(
+        context={"message_id": message_id, "choice": "yes"},
+        user_id="tag-user-9", channel_id="chan-1", post_id="answer-post",
+    )
+    assert client.post(helped_url(message_id), json=click).status_code == 200
+
+    async def check() -> None:
+        import uuid
+
+        engine = create_async_engine(TEST_DB_URL)
+        try:
+            async with async_sessionmaker(engine)() as session:
+                offer = await session.get(HelpedOffer, uuid.UUID(message_id))
+                ticket = await session.get(Ticket, uuid.UUID(ticket_id))
+                assert offer.active
+                assert offer.choice is None
+                assert ticket.status == TicketStatus.AI_PROCESSING
+        finally:
+            await engine.dispose()
+
+    asyncio.run(check())
+
+
+def test_helped_rejects_offer_after_user_reply(client: TestClient) -> None:
+    message_id, ticket_id = create_helped_offer(client, post_id="answer-post")
+    incoming = client.post(
+        "/api/v1/integrations/tag/messages",
+        json=payload(text="Новый вопрос", post_id="post-new", file_ids=[]),
+        headers=headers(),
+    )
+    assert incoming.status_code == 200
+    click = dict(context={"message_id": message_id, "choice": "yes"},
+                  user_id="tag-user-9", channel_id="chan-1", post_id="answer-post")
+    assert client.post(helped_url(message_id), json=click).status_code == 200
+
+    async def check() -> None:
+        import uuid
+
+        engine = create_async_engine(TEST_DB_URL)
+        try:
+            async with async_sessionmaker(engine)() as session:
+                offer = await session.get(HelpedOffer, uuid.UUID(message_id))
+                ticket = await session.get(Ticket, uuid.UUID(ticket_id))
+                assert offer.active
+                assert offer.choice is None
+                assert ticket.status == TicketStatus.AI_PROCESSING
+        finally:
+            await engine.dispose()
+
+    asyncio.run(check())
 
 
 def test_missing_token_is_unauthorized(client: TestClient) -> None:

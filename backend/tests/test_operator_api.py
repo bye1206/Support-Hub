@@ -12,11 +12,16 @@ import asyncio
 import json
 import threading
 import uuid
+from datetime import datetime
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import event, select, text
+from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.orm import Session
 
+from app.auth.operators import require_operator
 from app.config import get_settings
 from app.infra.container import Dependencies
 from app.infra.db import DatabaseClient
@@ -28,6 +33,7 @@ from app.models import (
     AuditLog,
     Conversation,
     DialogMode,
+    KbFolder,
     Operator,
     OperatorRole,
     OutboxEvent,
@@ -683,14 +689,14 @@ async def test_operator_reply_reaches_bot_via_outbox(
 
     handler = RoutingOutboxHandler(bot=OkBot(), fallback=LoggingOutboxHandler())
     async with session_factory() as session:
-        # Greeting outbound (ingress) + user_received + reply outbound.
         dispatched = await OutboxService(handler=handler).process_batch(session)
 
-    assert dispatched == 3
+    assert dispatched == 4
     assert len(delivered) == 2  # greeting note + the operator reply
     assert delivered[-1] == {
         "message_id": reply_message_id,
         "conversation_id": str(conversation_id),
+        "text": "Передаём специалисту",
     }
 
     async with session_factory() as check:
@@ -703,6 +709,15 @@ async def test_operator_reply_reaches_bot_via_outbox(
         ).all()
         # Greeting note + the operator reply, both delivered.
         assert {row.status for row in rows} == {OutboxStatus.PROCESSED}
+        workspace = (await check.scalars(select(OutboxEvent).where(
+            OutboxEvent.event_type == "message.created"
+        ))).one()
+        assert workspace.status == OutboxStatus.PROCESSED
+        assert workspace.payload == {
+            "ticket_id": ticket_id,
+            "conversation_id": str(conversation_id),
+            "message_id": reply_message_id,
+        }
 
 
 @pytest.mark.anyio
@@ -758,7 +773,7 @@ async def test_ticket_card_does_not_leak_other_conversation(
     for texts in sorted(by_conversation.values()):
         assert texts[0] == "здравствуйте"
         assert texts[1].startswith("Добрый день")
-        assert texts[1].endswith("Напишите ваш вопрос.")
+        assert texts[1].endswith("Вы обратились в чат технической поддержки пользователей офисов.")
     assert sorted(texts[2] for texts in by_conversation.values()) == [
         "Проблема А",
         "Проблема Б",
@@ -1004,6 +1019,7 @@ async def test_export_xlsx_roundtrip(client: TestClient, seed) -> None:
     rows = list(sheet.iter_rows(values_only=True))
     assert rows[0] == (
         "ID", "Статус", "Пользователь", "Оператор", "Создано", "Обновлено", "Закрыто",
+        "Категория", "Тема", "История диалога",
     )
     assert len(rows) >= 2
     # The seeded ticket sits in AI_PROCESSING — no closed time yet.
@@ -1046,7 +1062,9 @@ async def test_export_falls_back_to_csv_without_openpyxl(
     assert response.headers["Content-Disposition"].endswith('.csv"')
     body = response.content.decode("utf-8-sig")
     lines = body.splitlines()
-    assert lines[0] == "ID;Статус;Пользователь;Оператор;Создано;Обновлено;Закрыто"
+    assert lines[0] == (
+        "ID;Статус;Пользователь;Оператор;Создано;Обновлено;Закрыто;Категория;Тема;История диалога"
+    )
     assert len(lines) >= 2
 
 @pytest.mark.anyio
@@ -1110,6 +1128,312 @@ async def test_kb_crud_archive_and_operator_read(
         client.get("/api/v1/admin/kb/archive", headers=headers()).json()["articles"]
         == []
     )
+
+
+def _kb_folder(client: TestClient, name: str, parent_id: str | None = None) -> str:
+    response = client.post(
+        "/api/v1/admin/kb/folders", headers=headers(),
+        json={"name": name, "parent_id": parent_id},
+    )
+    assert response.status_code == 201
+    assert response.json()["name"] == name.strip()
+    return response.json()["folder_id"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("legacy_timestamps", [False, True])
+@pytest.mark.parametrize("expire_on_commit", [False, True])
+async def test_kb_folder_timestamp_and_session_compatibility(
+    operator_env, api_deps: Dependencies, session_factory: async_sessionmaker,
+    legacy_timestamps: bool, expire_on_commit: bool,
+) -> None:
+    async with session_factory() as session, session.begin():
+        actor = Operator(email="folder-author@corp.test", display_name="Folder Author")
+        session.add(actor)
+    app = create_app(deps=api_deps)
+    app.dependency_overrides[require_operator] = lambda: actor
+    api_deps.db.session_factory.configure(expire_on_commit=expire_on_commit)
+    try:
+        if legacy_timestamps:
+            async with session_factory() as session, session.begin():
+                await session.execute(text(
+                    "ALTER TABLE kb_folders ALTER COLUMN created_at DROP DEFAULT, "
+                    "ALTER COLUMN updated_at DROP DEFAULT"
+                ))
+        with TestClient(app, raise_server_exceptions=False) as client:
+            root = _kb_folder(client, "  Root  ")
+            child = _kb_folder(client, "Child", root)
+            renamed = client.put(
+                f"/api/v1/admin/kb/folders/{child}", headers=headers(),
+                json={"name": "  Renamed  "},
+            )
+            assert renamed.status_code == 200, renamed.text
+            assert renamed.json() == {
+                "folder_id": child, "name": "Renamed", "parent_id": root,
+            }
+            listed = client.get("/api/v1/admin/kb/folders", headers=headers())
+            assert listed.status_code == 200
+            assert listed.json()["folders"] == [
+                {"folder_id": child, "name": "Renamed", "parent_id": root},
+                {"folder_id": root, "name": "Root", "parent_id": None},
+            ]
+            missing = client.post(
+                "/api/v1/admin/kb/folders", headers=headers(),
+                json={"name": "Rejected", "parent_id": str(uuid.uuid4())},
+            )
+            assert missing.status_code == 404
+            assert missing.json()["error"]["code"] == "KB_NOT_FOUND"
+        async with session_factory() as session:
+            folders = list((await session.scalars(select(KbFolder))).all())
+            assert len(folders) == 2
+            for folder in folders:
+                assert folder.created_at.utcoffset() is not None
+                assert folder.updated_at >= folder.created_at
+            audits = list((await session.scalars(
+                select(AuditLog).where(AuditLog.action == "kb.folder_created")
+            )).all())
+            assert {str(a.entity_id) for a in audits} == {root, child}
+            assert all(a.actor_id == actor.id for a in audits)
+    finally:
+        api_deps.db.session_factory.configure(expire_on_commit=False)
+        if legacy_timestamps:
+            async with session_factory() as session, session.begin():
+                await session.execute(text(
+                    "ALTER TABLE kb_folders ALTER COLUMN created_at SET DEFAULT now(), "
+                    "ALTER COLUMN updated_at SET DEFAULT now()"
+                ))
+
+
+@pytest.mark.anyio
+async def test_kb_folder_commit_failure_is_atomic(
+    operator_env, api_deps: Dependencies, session_factory: async_sessionmaker,
+) -> None:
+    def fail_folder_commit(session: Session) -> None:
+        if any(
+            isinstance(row, AuditLog) and row.action == "kb.folder_created"
+            for row in session.new
+        ):
+            raise RuntimeError("simulated folder commit failure")
+
+    with TestClient(create_app(deps=api_deps), raise_server_exceptions=False) as client:
+        event.listen(Session, "before_commit", fail_folder_commit)
+        try:
+            response = client.post(
+                "/api/v1/admin/kb/folders", headers=headers(), json={"name": "Rejected"},
+            )
+        finally:
+            event.remove(Session, "before_commit", fail_folder_commit)
+        assert response.status_code == 500
+        assert response.json()["error"] == {
+            "code": "INTERNAL_ERROR", "message": "Internal server error", "details": None,
+        }
+        assert "simulated" not in response.text
+        async with session_factory() as session:
+            assert (await session.scalars(select(KbFolder))).all() == []
+            assert (await session.scalars(
+                select(AuditLog).where(AuditLog.action == "kb.folder_created")
+            )).all() == []
+        _kb_folder(client, "Retry")
+
+
+@pytest.mark.parametrize("name", ["", " \t\n ", "x" * 121])
+def test_kb_folder_name_validation(client: TestClient, name: str) -> None:
+    folder_id = _kb_folder(client, "  Original  ")
+    for method, url in (
+        (client.post, "/api/v1/admin/kb/folders"),
+        (client.put, f"/api/v1/admin/kb/folders/{folder_id}"),
+    ):
+        response = method(url, headers=headers(), json={"name": name})
+        assert response.status_code == 422
+    folders = client.get("/api/v1/admin/kb/folders", headers=headers()).json()["folders"]
+    assert folders == [{"folder_id": folder_id, "name": "Original", "parent_id": None}]
+
+
+def test_kb_folder_parent_validation_and_cycles(client: TestClient) -> None:
+    root = _kb_folder(client, "Root")
+    child = _kb_folder(client, "Child", root)
+    leaf = _kb_folder(client, "Leaf", child)
+    missing = str(uuid.uuid4())
+    created = client.post(
+        "/api/v1/admin/kb/folders", headers=headers(),
+        json={"name": "Invalid", "parent_id": missing},
+    )
+    assert created.status_code == 404
+    for parent_id, status, code in (
+        (missing, 404, "KB_NOT_FOUND"),
+        (root, 409, "KB_FOLDER_CYCLE"),
+        (child, 409, "KB_FOLDER_CYCLE"),
+        (leaf, 409, "KB_FOLDER_CYCLE"),
+    ):
+        response = client.put(
+            f"/api/v1/admin/kb/folders/{root}", headers=headers(),
+            json={"name": "Rejected", "parent_id": parent_id},
+        )
+        assert response.status_code == status
+        assert response.json()["error"]["code"] == code
+    folders = client.get("/api/v1/admin/kb/folders", headers=headers()).json()["folders"]
+    assert len(folders) == 3
+    assert next(f for f in folders if f["folder_id"] == root)["name"] == "Root"
+    renamed = client.put(
+        f"/api/v1/admin/kb/folders/{child}", headers=headers(), json={"name": " Renamed "},
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["name"] == "Renamed"
+    assert renamed.json()["parent_id"] == root
+    moved = client.put(
+        f"/api/v1/admin/kb/folders/{leaf}", headers=headers(),
+        json={"name": "Leaf", "parent_id": root},
+    )
+    assert moved.status_code == 200
+    assert moved.json()["parent_id"] == root
+    detached = client.put(
+        f"/api/v1/admin/kb/folders/{child}", headers=headers(),
+        json={"name": "Renamed", "parent_id": None},
+    )
+    assert detached.status_code == 200
+    assert detached.json()["parent_id"] is None
+    assert client.put(
+        f"/api/v1/admin/kb/folders/{missing}", headers=headers(), json={"name": "Missing"},
+    ).status_code == 404
+    assert client.delete(
+        f"/api/v1/admin/kb/folders/{missing}", headers=headers(),
+    ).status_code == 404
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_kb_folder_delete_reparents_children_and_articles(
+    client: TestClient, nested: bool,
+) -> None:
+    parent_id = _kb_folder(client, "Parent") if nested else None
+    removed = _kb_folder(client, "Removed", parent_id)
+    child = _kb_folder(client, "Child", removed)
+    leaf = _kb_folder(client, "Leaf", child)
+    article_ids = []
+    for title, folder_id in (("Active", removed), ("Archived", removed), ("Child", child)):
+        response = client.post(
+            "/api/v1/admin/kb", headers=headers(),
+            json={"title": title, "body": "Body", "folder_id": folder_id},
+        )
+        assert response.status_code == 201
+        article_ids.append(response.json()["article_id"])
+    assert client.delete(
+        f"/api/v1/admin/kb/{article_ids[1]}", headers=headers(),
+    ).status_code == 204
+    assert client.delete(
+        f"/api/v1/admin/kb/folders/{removed}", headers=headers(),
+    ).status_code == 204
+    folders = {
+        f["folder_id"]: f
+        for f in client.get("/api/v1/admin/kb/folders", headers=headers()).json()["folders"]
+    }
+    assert removed not in folders
+    assert folders[child]["parent_id"] == parent_id
+    assert folders[leaf]["parent_id"] == child
+    active = client.get("/api/v1/admin/kb", headers=headers()).json()["articles"]
+    archived = client.get("/api/v1/admin/kb/archive", headers=headers()).json()["articles"]
+    articles = {a["article_id"]: a for a in active + archived}
+    assert set(articles) == set(article_ids)
+    assert articles[article_ids[0]]["folder_id"] == parent_id
+    assert articles[article_ids[1]]["folder_id"] == parent_id
+    assert articles[article_ids[1]]["deleted_at"] is not None
+    assert articles[article_ids[2]]["folder_id"] == child
+
+
+def test_kb_article_folder_validation_and_null_move(client: TestClient) -> None:
+    folder_id = _kb_folder(client, "Folder")
+    missing = str(uuid.uuid4())
+    rejected = client.post(
+        "/api/v1/admin/kb", headers=headers(),
+        json={"title": "Rejected", "body": "Body", "folder_id": missing},
+    )
+    assert rejected.status_code == 404
+    assert rejected.json()["error"]["code"] == "KB_NOT_FOUND"
+    assert client.get("/api/v1/admin/kb", headers=headers()).json()["articles"] == []
+    created = client.post(
+        "/api/v1/admin/kb", headers=headers(),
+        json={"title": "Original", "body": "Body", "folder_id": folder_id},
+    )
+    assert created.status_code == 201
+    article_id = created.json()["article_id"]
+    assert created.json()["folder_id"] == folder_id
+    assert client.post(
+        f"/api/v1/admin/kb/{article_id}/lock", headers=headers(),
+    ).status_code == 200
+    rejected = client.put(
+        f"/api/v1/admin/kb/{article_id}", headers=headers(),
+        json={"title": "Rejected", "folder_id": missing},
+    )
+    assert rejected.status_code == 404
+    persisted = client.get("/api/v1/admin/kb", headers=headers()).json()["articles"][0]
+    assert persisted["title"] == "Original"
+    assert persisted["folder_id"] == folder_id
+    edited = client.put(
+        f"/api/v1/admin/kb/{article_id}", headers=headers(), json={"title": "Edited"},
+    )
+    assert edited.status_code == 200
+    assert edited.json()["folder_id"] == folder_id
+    assert datetime.fromisoformat(edited.json()["updated_at"]) > datetime.fromisoformat(
+        created.json()["updated_at"]
+    )
+    moved = client.put(
+        f"/api/v1/admin/kb/{article_id}", headers=headers(), json={"folder_id": None},
+    )
+    assert moved.status_code == 200
+    assert moved.json()["folder_id"] is None
+    listed = client.get("/api/v1/operator/kb", headers=headers()).json()["articles"][0]
+    assert listed["folder_id"] is None
+    assert listed["updated_at"] == moved.json()["updated_at"]
+    moved_back = client.put(
+        f"/api/v1/admin/kb/{article_id}", headers=headers(), json={"folder_id": folder_id},
+    )
+    assert moved_back.status_code == 200
+    assert moved_back.json()["folder_id"] == folder_id
+
+
+def test_kb_update_and_restore_retain_attachments(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("FILES_DIR", str(tmp_path))
+    get_settings.cache_clear()
+    created = client.post(
+        "/api/v1/admin/kb", headers=headers(), json={"title": "Files", "body": "Body"},
+    )
+    assert created.status_code == 201
+    assert created.json()["attachments"] == []
+    article_id = created.json()["article_id"]
+    attachments = []
+    for name in ("first.txt", "second.txt"):
+        response = client.post(
+            f"/api/v1/admin/kb/{article_id}/attachments", headers=headers(),
+            files={"file": (name, b"content", "text/plain")},
+        )
+        assert response.status_code == 200
+        attachments.append(response.json())
+    expected = sorted(attachments, key=lambda a: a["attachment_id"])
+    assert client.post(
+        f"/api/v1/admin/kb/{article_id}/lock", headers=headers(),
+    ).status_code == 200
+    edited = client.put(
+        f"/api/v1/admin/kb/{article_id}", headers=headers(), json={"body": "Edited"},
+    )
+    assert edited.status_code == 200
+    assert sorted(edited.json()["attachments"], key=lambda a: a["attachment_id"]) == expected
+    assert client.delete(
+        f"/api/v1/admin/kb/{article_id}", headers=headers(),
+    ).status_code == 204
+    archived = client.get("/api/v1/admin/kb/archive", headers=headers()).json()["articles"][0]
+    assert sorted(archived["attachments"], key=lambda a: a["attachment_id"]) == expected
+    restored = client.post(f"/api/v1/admin/kb/{article_id}/restore", headers=headers())
+    assert restored.status_code == 200
+    assert restored.json()["deleted_at"] is None
+    assert sorted(restored.json()["attachments"], key=lambda a: a["attachment_id"]) == expected
+    assert datetime.fromisoformat(restored.json()["updated_at"]) > datetime.fromisoformat(
+        archived["updated_at"]
+    )
+    for url in ("/api/v1/admin/kb", "/api/v1/operator/kb"):
+        listed = client.get(url, headers=headers()).json()["articles"][0]
+        assert sorted(listed["attachments"], key=lambda a: a["attachment_id"]) == expected
+        assert listed["updated_at"] == restored.json()["updated_at"]
 
 
 def _self_operator_id(client: TestClient) -> str:

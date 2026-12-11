@@ -50,6 +50,14 @@ class Settings(BaseSettings):
     max_attachment_mb: int = Field(
         default=25, validation_alias=AliasChoices("MAX_ATTACHMENT_MB")
     )
+    max_kb_attachment_mb: int = Field(
+        default=50, ge=1, le=1024, validation_alias=AliasChoices("MAX_KB_ATTACHMENT_MB")
+    )
+
+    file_cleanup_enabled: bool = False
+    file_cleanup_pending_grace_days: int = Field(default=7, ge=7)
+    file_cleanup_batch_size: int = Field(default=100, ge=1, le=1000)
+    file_cleanup_retry_seconds: int = Field(default=300, ge=1, le=86400)
 
     # Maximum time one readiness probe may take before the dependency counts as down.
     # Generous default: first connection on a cold machine can be slow (IPv6 fallback).
@@ -127,6 +135,16 @@ class Settings(BaseSettings):
     # integration team must be notified in advance - update these then.
     ai_trigger_resolved_code: str = "hnQRDemsuPZY"
     ai_trigger_operator_code: str = "tY7Ve077FyZR1"
+    # Follow-up "15+10" (owner request 2026-12-08, orchestrator tech doc):
+    # 15 minutes of user silence after an AI answer -> the "решена?" prompt;
+    # 10 more minutes of silence -> the ticket auto-closes (ai_auto_resolved).
+    ai_followup_question_seconds: int = 900
+    ai_followup_close_seconds: int = 600
+
+    # Owner request (2026-12-08): after a score, the review text is awaited
+    # for this long; a later user message starts a NEW dialog instead of
+    # being swallowed as a week-late "review".
+    rating_review_window_minutes: int = 60
 
     # Stage 7: operator workspace authentication (docs/08 §1). Target is
     # Keycloak OIDC (Q-09: issuer/client unknown yet); pass 1 uses a shared
@@ -190,10 +208,13 @@ class Settings(BaseSettings):
     # orchestrator relays the click to our /api/v1/integrations/tag/rating.
     # Empty = direct buttons at app_base_url (needs the whitelist above).
     tag_rating_button_url: str = ""
+    tag_helped_button_base_url: str = Field(
+        default="", validation_alias=AliasChoices("TAG_HELPED_BUTTON_BASE_URL")
+    )
     # Break-glass account for AD outages (stored in the vault, not in git).
     auth_local_user: str = ""
     auth_local_pass: str = ""
-    auth_session_ttl_seconds: int = 43200  # 12 h; fixed TTL, re-login after
+    auth_session_ttl_seconds: int = 86400  # fixed 24 h for all operators
     auth_cache_ttl_seconds: int = 900  # successful logins, in-process
     # Rate limiter key is the LOGIN (proxy-safe behind nginx without
     # trusting X-Forwarded-For): N failed sign-ins for one account -> 403.

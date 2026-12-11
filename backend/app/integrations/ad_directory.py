@@ -53,6 +53,7 @@ _USER_ATTRIBUTES = [
     "company",
     "telephoneNumber",
     "mobilepers",
+    "mobile",
     "manager",
     "distinguishedName",
     "userAccountControl",
@@ -72,13 +73,25 @@ class AdUnavailableError(Exception):
 
 def filetime_to_datetime(raw: Any) -> datetime | None:
     """Windows FILETIME (100 ns since 1601-01-01) -> UTC datetime."""
+    if isinstance(raw, bool):
+        return None
     try:
-        value = int(str(raw))
-    except (TypeError, ValueError):
+        if isinstance(raw, datetime):
+            converted = (
+                raw.replace(tzinfo=UTC) if raw.tzinfo is None else raw.astimezone(UTC)
+            )
+        elif isinstance(raw, (int, str, bytes)):
+            value = int(raw)
+            if value <= 0 or value >= 9223372036854775807:
+                return None
+            converted = _FILETIME_EPOCH + timedelta(microseconds=value // 10)
+        else:
+            return None
+        if _FILETIME_EPOCH < converted < datetime.max.replace(tzinfo=UTC):
+            return converted
+    except (TypeError, ValueError, OverflowError):
         return None
-    if value <= 0:  # 0 / 9223372036854775807 = "never set" / "never expires"
-        return None
-    return _FILETIME_EPOCH + timedelta(microseconds=value / 10)
+    return None
 
 
 def _cn_of(dn: str) -> str:
@@ -117,7 +130,11 @@ def demo_card(login: str) -> dict[str, Any]:
         "full_name": "Иван Петров",
         "email": f"{login}@corp.tander.ru",
         "title": "Ведущий специалист",
-        "department": "Департамент ИТ",
+        "department": (
+            'Сектор голосовой поддержки клиентов "Магнит-Доставка"'
+            if login == "video.tester"
+            else "Департамент ИТ"
+        ),
         "company": "Магнит",
         "phone": "8-800-555-35-35",
         "mobile": "+7-900-123-45-67",
@@ -244,6 +261,10 @@ class AdDirectory:
             raise AdUnavailableError("AD directory is not configured")
         conn = self._connect()
         try:
+            attributes = _USER_ATTRIBUTES
+            schema = conn.server.schema
+            if schema and "mobilepers" not in schema.attribute_types:
+                attributes = [attr for attr in attributes if attr != "mobilepers"]
             candidates: list[str] = []
             if prefer_email:
                 candidates.append(f"(mail={prefer_email})")
@@ -280,7 +301,7 @@ class AdDirectory:
                 conn.search(
                     self._settings.ldap_base_dn,
                     f"(&(objectClass=user)(objectCategory=user){filter_expr})",
-                    attributes=_USER_ATTRIBUTES,
+                    attributes=attributes,
                     search_scope="SUBTREE",
                     size_limit=5,
                 )
@@ -330,7 +351,8 @@ class AdDirectory:
                 "department": _attr_str(entry, "department"),
                 "company": _attr_str(entry, "company"),
                 "phone": _attr_str(entry, "telephoneNumber"),
-                "mobile": _attr_str(entry, "mobilepers"),
+                "mobile": _attr_str(entry, "mobilepers").strip()
+                or _attr_str(entry, "mobile").strip(),
                 "manager": manager,
                 "disabled": bool(uac & _UAC_DISABLED),
                 "locked": bool(computed & _UAC_LOCKED),
@@ -381,7 +403,10 @@ class AdDirectory:
             receive_timeout=timeout_seconds or settings.ldap_timeout_seconds,
         )
         if not conn.bind():
-            raise AdUnavailableError("AD service bind failed")
+            # Diagnostics (2026-12-08): bind() hides WHY it failed; surface
+            # the LDAP result / socket error (never contains the password).
+            reason = str(conn.last_error or conn.result or "unknown")
+            raise AdUnavailableError(f"AD service bind failed: {reason}")
         return conn
 
     def _read_groups(self, conn: Any, user_dn: str) -> list[dict[str, str]]:

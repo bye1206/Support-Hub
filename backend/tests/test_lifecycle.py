@@ -5,9 +5,10 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, inspect, select, text
 
-from app.domain.exceptions import StateConflict
+from app.domain.exceptions import StateConflict, TransitionNotAllowed
+from app.infra.file_storage import LocalFileStorage
 from app.models import (
     AuditLog,
     Conversation,
@@ -21,7 +22,7 @@ from app.models import (
     TicketStatus,
 )
 from app.repositories.conversations import SessionRepository
-from app.services.messages import MessageService
+from app.services.messages import IncomingFile, MessageService
 from app.services.sessions import SESSION_DURATION, SessionService
 from app.services.tickets import TicketService
 
@@ -39,9 +40,7 @@ def ingress_kwargs(**overrides: object) -> dict:
 
 
 async def start_dialog(session, text: str, *, post_id: str | None = None):
-    """Owner flow (2026-11-13): the first message of a fresh dialog only
-    gets the greeting; the actual question (this helper's text) is what
-    reaches the AI. Returns the question's ingest result."""
+    """Start a dialog with a greeting and a subsequent user question."""
     service = MessageService()
     await service.handle_incoming_user_message(
         session,
@@ -65,9 +64,6 @@ async def test_first_message_creates_full_chain(session_factory) -> None:
 
         # P-06: user auto-provisioned with the channel identity.
         assert result.message.author_user_id is not None
-        # Owner flow (clarified 2026-11-18): the FIRST message is the
-        # greeting stage — no AI call yet, but the ticket already enters
-        # "Обработка ИИ" (AI_PROCESSING).
         assert result.ticket.status == TicketStatus.AI_PROCESSING
         assert result.conversation.mode == DialogMode.AI_ACTIVE
         assert result.conversation_created is True
@@ -75,13 +71,77 @@ async def test_first_message_creates_full_chain(session_factory) -> None:
         assert result.session.expires_at - result.session.started_at == SESSION_DURATION
         assert result.message.sequence_no == 1
 
-        outbox = list((await session.scalars(select(OutboxEvent))).all())
-        assert [e.event_type for e in outbox] == ["message.outbound"]  # greeting
+        outbox = list((await session.scalars(
+            select(OutboxEvent).order_by(OutboxEvent.created_at)
+        )).all())
+        assert [event.event_type for event in outbox] == [
+            "message.outbound", "message.user_received",
+        ]
+        assert outbox[0].created_at < outbox[1].created_at
 
         audit_actions = set(
             (await session.scalars(select(AuditLog.action))).all()
         )
         assert {"ticket.created", "message.created"} <= audit_actions
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("text_value", ["Привет!", "Добрый день 👋", "Здравствуйте."])
+async def test_first_pure_greeting_goes_to_ai(session_factory, text_value: str) -> None:
+    async with session_factory() as session:
+        result = await MessageService().handle_incoming_user_message(
+            session, **ingress_kwargs(text=text_value),
+        )
+        events = list((await session.scalars(
+            select(OutboxEvent.event_type).order_by(OutboxEvent.created_at)
+        )).all())
+        greeting = await session.scalar(select(Message).where(
+            Message.conversation_id == result.conversation.id,
+            Message.author_type == MessageAuthorType.SYSTEM,
+        ))
+        assert events == ["message.outbound", "message.user_received"]
+        assert greeting is not None
+        assert greeting.text.endswith(
+            "Вы обратились в чат технической поддержки пользователей офисов."
+        )
+
+
+@pytest.mark.anyio
+async def test_first_question_with_greeting_is_sent_to_ai(session_factory) -> None:
+    async with session_factory() as session:
+        result = await MessageService().handle_incoming_user_message(
+            session, **ingress_kwargs(text="Привет, у меня проблема с форти"),
+        )
+        events = list((await session.scalars(
+            select(OutboxEvent).order_by(OutboxEvent.created_at)
+        )).all())
+        assert [event.event_type for event in events] == [
+            "message.outbound", "message.user_received",
+        ]
+        greeting = await session.scalar(select(Message).where(
+            Message.conversation_id == result.conversation.id,
+            Message.author_type == MessageAuthorType.SYSTEM,
+        ))
+        assert greeting is not None
+        assert greeting.text.endswith(
+            "Вы обратились в чат технической поддержки пользователей офисов."
+        )
+
+
+@pytest.mark.anyio
+async def test_first_file_only_message_starts_ai(session_factory, tmp_path) -> None:
+    service = MessageService(storage=LocalFileStorage(str(tmp_path)))
+    async with session_factory() as session:
+        result = await service.handle_incoming_user_message(
+            session,
+            **ingress_kwargs(
+                text="", files=[IncomingFile("problem.png", "image/png", b"image")],
+            ),
+        )
+        assert result.message.text == ""
+        assert list((await session.scalars(
+            select(OutboxEvent.event_type).order_by(OutboxEvent.created_at)
+        )).all()) == ["message.outbound", "message.user_received"]
 
 
 @pytest.mark.anyio
@@ -103,9 +163,9 @@ async def test_duplicate_post_id_does_not_create_second_message(session_factory)
     assert second.message.id == first.message.id
 
     async with session_factory() as check:
-        # The user's hello + the greeting note; the duplicate was dropped.
         assert len(list((await check.scalars(select(Message))).all())) == 2
-        assert len(list((await check.scalars(select(OutboxEvent))).all())) == 1
+        events = list((await check.scalars(select(OutboxEvent.event_type))).all())
+        assert sorted(events) == ["message.outbound", "message.user_received"]
         assert len(list((await check.scalars(select(Ticket))).all())) == 1
 
 
@@ -129,11 +189,14 @@ async def test_ai_reply_opens_new_ticket(session_factory) -> None:
     assert reply.message.author_type == MessageAuthorType.AI
 
     async with session_factory() as check:
-        events = list((await check.scalars(select(OutboxEvent.event_type))).all())
+        events = list((await check.scalars(
+            select(OutboxEvent.event_type).order_by(OutboxEvent.created_at)
+        )).all())
     assert events == [
-        "message.outbound",  # greeting note
-        "message.user_received",  # the question
-        "message.outbound",  # the AI answer
+        "message.outbound",
+        "message.user_received",
+        "message.user_received",
+        "message.outbound",
     ]
 
 
@@ -286,11 +349,173 @@ async def test_optimistic_conflict_on_simultaneous_resolve(session_factory) -> N
         stale_version = loser_ticket.state_version
         await winner.get(Ticket, ticket_id)
         await TicketService().resolve(winner, ticket_id)
+        before = await _lifecycle_effects(winner)
 
         with pytest.raises(StateConflict):
             await TicketService().resolve(loser, ticket_id)
 
+        assert await _lifecycle_effects(winner) == before
     assert stale_version == 2  # both loaded after the first message (v1 -> v2)
+
+
+async def _lifecycle_effects(session) -> tuple[frozenset, ...]:
+    return tuple([
+        frozenset(await session.scalars(select(model.id)))
+        for model in (Message, OutboxEvent, AuditLog)
+    ])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("mutation", "winner_mutation"),
+    [
+        ("close", "resolve"),
+        ("close", "close"),
+        ("close_on_timeout", "resolve"),
+        ("close_on_timeout", "close_on_timeout"),
+    ],
+)
+async def test_stale_terminal_mutation_conflicts_without_side_effects(
+    session_factory, mutation, winner_mutation,
+) -> None:
+    async with session_factory() as session:
+        first = await start_dialog(session, "Stale terminal mutation")
+        ticket_id = first.ticket.id
+    async with session_factory() as loser, session_factory() as winner:
+        stale = await loser.get(Ticket, ticket_id)
+        assert stale.state_version == 2
+        await getattr(TicketService(), winner_mutation)(winner, ticket_id)
+        await winner.commit()
+        before = await _lifecycle_effects(winner)
+        with pytest.raises(StateConflict, match="changed concurrently"):
+            await getattr(TicketService(), mutation)(loser, ticket_id=ticket_id)
+        assert await _lifecycle_effects(winner) == before
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mutation", ["resolve", "close", "close_on_timeout"])
+async def test_fresh_terminal_mutation_preserves_transition_contract(
+    session_factory, mutation,
+) -> None:
+    async with session_factory() as session:
+        first = await start_dialog(session, "Fresh terminal mutation")
+        ticket_id = first.ticket.id
+        await getattr(TicketService(), mutation)(session, ticket_id)
+        await session.commit()
+        before = await _lifecycle_effects(session)
+    async with session_factory() as session:
+        if mutation == "close_on_timeout":
+            assert await TicketService().close_on_timeout(session, ticket_id) is None
+        else:
+            with pytest.raises(TransitionNotAllowed):
+                await getattr(TicketService(), mutation)(session, ticket_id)
+        assert await _lifecycle_effects(session) == before
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mutation", ["resolve", "close", "close_on_timeout"])
+@pytest.mark.parametrize("expired_attributes", [None, ["state_version"], ["status"]])
+async def test_terminal_mutation_with_expired_identity(
+    session_factory, mutation, expired_attributes,
+) -> None:
+    async with session_factory() as session:
+        first = await start_dialog(session, "Expired identity")
+        ticket = first.ticket
+        ticket_id = ticket.id
+        session.expire(ticket, attribute_names=expired_attributes)
+        result = await getattr(TicketService(), mutation)(session, ticket_id)
+        assert result is ticket
+        assert result.state_version == 3
+        assert result.status == (
+            TicketStatus.RESOLVED if mutation == "resolve" else TicketStatus.CLOSED
+        )
+        await session.commit()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("competing_resolve", [False, True])
+async def test_resolve_retry_keeps_original_version_after_savepoint_expiration(
+    session_factory, competing_resolve,
+) -> None:
+    async with session_factory() as session:
+        first = await start_dialog(session, "Retry version")
+        ticket_id = first.ticket.id
+        blocker = Conversation(user_id=first.ticket.user_id)
+        session.add(blocker)
+        await session.flush()
+        blocked_ticket = Ticket(
+            conversation_id=blocker.id,
+            user_id=first.ticket.user_id,
+            status=TicketStatus.AI_PROCESSING,
+        )
+        session.add(blocked_ticket)
+        await session.commit()
+    retrying = asyncio.Event()
+    resume = asyncio.Event()
+
+    class ContendedResolve(TicketService):
+        lock_attempts = 0
+        block_note = True
+
+        async def _lock_assignment(self, session, ticket_id, assignee_id=None):
+            self.lock_attempts += 1
+            if self.lock_attempts == 2:
+                retrying.set()
+                await resume.wait()
+            return await super()._lock_assignment(session, ticket_id, assignee_id)
+
+        async def _notify_resolution(self, session, conversation_id, **kwargs):
+            await super()._notify_resolution(session, conversation_id, **kwargs)
+            if self.block_note:
+                self.block_note = False
+                await self._routing.lock_ticket(session, blocked_ticket.id)
+
+    async with session_factory() as holder, session_factory() as loser:
+        await holder.execute(
+            select(Conversation).where(Conversation.id == blocker.id).with_for_update()
+        )
+        stale = await loser.get(Ticket, ticket_id)
+        assert stale.state_version == 2
+        service = ContendedResolve()
+        task = asyncio.create_task(service.resolve(loser, ticket_id))
+        try:
+            await asyncio.wait_for(retrying.wait(), 5)
+            assert "state_version" in inspect(stale).expired_attributes
+            if competing_resolve:
+                async with session_factory() as winner:
+                    await TicketService().resolve(winner, ticket_id)
+        finally:
+            resume.set()
+        if competing_resolve:
+            with pytest.raises(StateConflict, match="changed concurrently"):
+                await asyncio.wait_for(task, 5)
+        else:
+            resolved = await asyncio.wait_for(task, 5)
+            assert resolved.state_version == 3
+        assert service.lock_attempts == 2
+        await holder.rollback()
+    async with session_factory() as session:
+        ticket = await session.get(Ticket, ticket_id)
+        assert ticket.status == TicketStatus.RESOLVED
+        assert ticket.state_version == 3
+        notes = list(await session.scalars(
+            select(Message).where(
+                Message.conversation_id == ticket.conversation_id,
+                Message.author_type == MessageAuthorType.SYSTEM,
+                Message.text.contains("Оцените, пожалуйста"),
+            )
+        ))
+        assert len(notes) == 1
+        outbound = list(await session.scalars(
+            select(OutboxEvent).where(OutboxEvent.aggregate_id == notes[0].id)
+        ))
+        assert len(outbound) == 1
+        audits = list(await session.scalars(
+            select(AuditLog).where(
+                AuditLog.entity_id == ticket_id, AuditLog.action == "ticket.resolved"
+            )
+        ))
+        assert len(audits) == 1
 
 
 @pytest.mark.anyio
@@ -357,3 +582,104 @@ async def _expire_seed_session(session_factory, conversation_id: uuid.UUID) -> N
         active.started_at = datetime.now(UTC) - timedelta(hours=4)
         active.expires_at = active.started_at + SESSION_DURATION
         await session.commit()
+
+
+async def _wait_for_pg_blocker(session_factory, pid: int) -> None:
+    async with session_factory() as observer:
+        while not await observer.scalar(text("SELECT pg_blocking_pids(:pid)"), {"pid": pid}):
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.anyio
+async def test_expired_ingress_waits_for_manual_close_without_holding_session_lock(
+    session_factory,
+) -> None:
+    async with session_factory() as session:
+        original = await MessageService().handle_incoming_user_message(
+            session, **ingress_kwargs(text="Initial", external_post_id="before-close-race")
+        )
+    conversation_id = original.conversation.id
+    await _expire_seed_session(session_factory, conversation_id)
+    close_before_end = asyncio.Event()
+    release_close = asyncio.Event()
+
+    class PausedCloseSessions(SessionService):
+        async def end_active(self, session, conversation_id):
+            close_before_end.set()
+            await release_close.wait()
+            await super().end_active(session, conversation_id)
+
+    async with session_factory() as closer, session_factory() as ingress:
+        ingress_pid = await ingress.scalar(text("SELECT pg_backend_pid()"))
+        close_task = asyncio.create_task(TicketService(sessions=PausedCloseSessions()).close(
+            closer, original.ticket.id
+        ))
+        await asyncio.wait_for(close_before_end.wait(), 5)
+        incoming_task = asyncio.create_task(MessageService().handle_incoming_user_message(
+            ingress, **ingress_kwargs(text="Must persist", external_post_id="during-close-race")
+        ))
+        try:
+            await asyncio.wait_for(_wait_for_pg_blocker(session_factory, ingress_pid), 5)
+            async with session_factory() as observer:
+                session_id = await observer.scalar(
+                    select(ConversationSession.id)
+                    .where(ConversationSession.conversation_id == conversation_id)
+                    .with_for_update(nowait=True)
+                )
+                assert session_id == original.session.id
+            assert not incoming_task.done()
+        finally:
+            release_close.set()
+            closed, incoming = await asyncio.wait_for(asyncio.gather(close_task, incoming_task), 5)
+    assert closed.status == TicketStatus.CLOSED
+    assert incoming.ticket.id != original.ticket.id
+    assert incoming.conversation_created
+    assert incoming.ticket.status == TicketStatus.AI_PROCESSING
+    assert incoming.conversation.mode == DialogMode.AI_ACTIVE
+    assert incoming.message.sequence_no == 1
+    assert incoming.session.expires_at - incoming.session.started_at == SESSION_DURATION
+    async with session_factory() as session:
+        replay = await MessageService().handle_incoming_user_message(
+            session, **ingress_kwargs(text="Replay", external_post_id="during-close-race")
+        )
+        assert replay.deduplicated
+        assert replay.message.id == incoming.message.id
+        assert await session.scalar(select(func.count()).select_from(Message).where(
+            Message.external_post_id == "during-close-race"
+        )) == 1
+        assert await session.scalar(select(func.count()).select_from(Ticket)) == 2
+        assert (await session.get(Conversation, conversation_id)).mode == DialogMode.CLOSED
+        assert (await session.get(ConversationSession, original.session.id)).status == (
+            SessionStatus.ENDED
+        )
+        assert await session.scalar(select(func.count()).select_from(AuditLog).where(
+            AuditLog.action == "ticket.closed", AuditLog.entity_id == original.ticket.id
+        )) == 1
+        assert await session.scalar(select(func.count()).select_from(AuditLog).where(
+            AuditLog.action == "ticket.timeout_closed", AuditLog.entity_id == original.ticket.id
+        )) == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("method", ["ensure_active", "has_live_session"])
+async def test_session_mutations_lock_conversation_before_expired_session(session_factory, method):
+    conversation_id, _ = await _seed_conversation(session_factory, f"lock-order-{method}")
+    await _expire_seed_session(session_factory, conversation_id)
+    async with session_factory() as holder, session_factory() as contender:
+        await holder.execute(
+            select(Conversation.id).where(Conversation.id == conversation_id)
+            .with_for_update(key_share=True)
+        )
+        contender_pid = await contender.scalar(text("SELECT pg_backend_pid()"))
+        operation = asyncio.create_task(
+            getattr(SessionService(), method)(contender, conversation_id)
+        )
+        try:
+            await asyncio.wait_for(_wait_for_pg_blocker(session_factory, contender_pid), 5)
+            assert await asyncio.wait_for(SessionRepository().end_active(
+                holder, conversation_id, at=datetime.now(UTC)
+            ), 2) == 1
+        finally:
+            await holder.rollback()
+        await asyncio.wait_for(operation, 5)
+        await contender.commit()

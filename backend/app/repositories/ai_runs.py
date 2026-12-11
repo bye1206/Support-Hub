@@ -7,13 +7,13 @@ attempt_no) - a re-delivered trigger event never creates a second run.
 """
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import AiHandoff, AiProcessingRun, AiRunStatus, HandoffReason
+from app.models import AiHandoff, AiProcessingRun, AiRunStatus, HandoffReason, OutboxEvent
 
 
 class AiHandoffRepository:
@@ -143,8 +143,48 @@ class AiRunRepository:
         if run is None:
             return None
         run.status = AiRunStatus.RUNNING
+        run.updated_at = datetime.now(UTC)
         await session.flush()
         return run
+
+    async def stale_running(
+        self, session: AsyncSession, *, older_than: datetime, limit: int = 10
+    ) -> list[AiProcessingRun]:
+        stmt = (
+            select(AiProcessingRun)
+            .where(
+                AiProcessingRun.status == AiRunStatus.RUNNING,
+                AiProcessingRun.created_at < older_than,
+                AiProcessingRun.updated_at < older_than,
+            )
+            .order_by(AiProcessingRun.updated_at, AiProcessingRun.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        return list((await session.scalars(stmt)).all())
+
+    async def terminal_indicators_without_cleanup(
+        self, session: AsyncSession, *, limit: int = 10
+    ) -> list[AiProcessingRun]:
+        stmt = (
+            select(AiProcessingRun)
+            .where(
+                AiProcessingRun.status.in_([
+                    AiRunStatus.FAILED, AiRunStatus.CANCELLED, AiRunStatus.SUCCEEDED
+                ]),
+                AiProcessingRun.indicator_post_id.is_not(None),
+                AiProcessingRun.response_message_id.is_(None),
+                ~select(OutboxEvent.id).where(
+                    OutboxEvent.event_type == "tag.indicator_cleanup",
+                    OutboxEvent.aggregate_type == "ai_run",
+                    OutboxEvent.aggregate_id == AiProcessingRun.id,
+                ).exists(),
+            )
+            .order_by(AiProcessingRun.created_at, AiProcessingRun.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        return list((await session.scalars(stmt)).all())
 
     async def mark_succeeded(
         self,

@@ -3,13 +3,15 @@
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import String, case, desc, exists, func, or_, select, update
+from sqlalchemy import String, and_, case, desc, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.domain.exceptions import StateConflict
 from app.models import (
     Conversation,
     ConversationSession,
+    DialogParticipant,
     Message,
     SessionStatus,
     Tag,
@@ -21,6 +23,7 @@ from app.models import (
     User,
     UserIdentity,
 )
+from app.repositories.messages import MessageRepository
 
 
 class TicketRepository:
@@ -40,15 +43,19 @@ class TicketRepository:
         return ticket
 
     async def list_for_user(
-        self, session: AsyncSession, user_id: uuid.UUID, *, limit: int = 20
+        self, session: AsyncSession, user_id: uuid.UUID, *, limit: int = 20,
+        offset: int = 0, exclude_ticket_id: uuid.UUID | None = None,
     ) -> list[Ticket]:
         """Recent ticket history for the operator customer card (docs/06 §5)."""
         stmt = (
             select(Ticket)
             .where(Ticket.user_id == user_id)
-            .order_by(desc(Ticket.updated_at), desc(Ticket.created_at))
+            .order_by(desc(Ticket.updated_at), desc(Ticket.created_at), desc(Ticket.id))
             .limit(limit)
+            .offset(offset)
         )
+        if exclude_ticket_id is not None:
+            stmt = stmt.where(Ticket.id != exclude_ticket_id)
         return list((await session.scalars(stmt)).all())
 
     async def get_last_for_user(
@@ -112,17 +119,21 @@ class TicketRepository:
         from_status: str | None = None,
         to_status: str | None = None,
         changed_at: datetime | None = None,
-    ) -> None:
-        session.add(
-            TicketStatusHistory(
-                ticket_id=ticket_id,
-                kind=kind,
-                from_status=from_status,
-                to_status=to_status,
-                changed_at=changed_at or datetime.now(UTC),
-            )
+        sla_deadline: datetime | None = None,
+        sla_outcome: str | None = None,
+    ) -> TicketStatusHistory:
+        event = TicketStatusHistory(
+            ticket_id=ticket_id,
+            kind=kind,
+            from_status=from_status,
+            to_status=to_status,
+            changed_at=changed_at or datetime.now(UTC),
+            sla_deadline=sla_deadline,
+            sla_outcome=sla_outcome,
         )
+        session.add(event)
         await session.flush()
+        return event
 
     async def list_history(
         self, session: AsyncSession, ticket_id: uuid.UUID
@@ -143,8 +154,29 @@ class TicketRepository:
             .where(Ticket.id == ticket_id)
             .values(sla_deadline=deadline, sla_breached_at=None)
         )
+        await self.add_history(
+            session, ticket_id=ticket_id, kind=TicketHistoryKind.SLA_ARMED,
+            sla_deadline=deadline, sla_outcome="armed",
+        )
 
-    async def clear_sla(self, session: AsyncSession, ticket_id: uuid.UUID) -> None:
+    async def clear_sla(
+        self, session: AsyncSession, ticket_id: uuid.UUID, *,
+        reply_at: datetime | None = None, record: bool = True,
+    ) -> None:
+        deadline = await session.scalar(
+            select(Ticket.sla_deadline).where(Ticket.id == ticket_id).with_for_update()
+        )
+        if deadline is not None and record:
+            if reply_at is None:
+                kind, outcome = TicketHistoryKind.SLA_STOPPED, "stopped"
+            elif reply_at <= deadline:
+                kind, outcome = TicketHistoryKind.SLA_MET, "on_time"
+            else:
+                kind, outcome = TicketHistoryKind.SLA_REPLY, "late"
+            await self.add_history(
+                session, ticket_id=ticket_id, kind=kind, changed_at=reply_at,
+                sla_deadline=deadline, sla_outcome=outcome,
+            )
         await session.execute(
             update(Ticket)
             .where(Ticket.id == ticket_id)
@@ -152,19 +184,28 @@ class TicketRepository:
         )
 
     async def mark_sla_breached(
-        self, session: AsyncSession, ticket_id: uuid.UUID, at: datetime
+        self, session: AsyncSession, ticket_id: uuid.UUID, at: datetime,
+        *, observed_deadline: datetime,
     ) -> bool:
         """Flag the breach once (idempotent); returns True when it changed."""
         result = await session.execute(
             update(Ticket)
             .where(
                 Ticket.id == ticket_id,
+                Ticket.status == TicketStatus.OPEN,
                 Ticket.sla_breached_at.is_(None),
-                Ticket.sla_deadline.is_not(None),
+                Ticket.sla_deadline == observed_deadline,
+                Ticket.sla_deadline < at,
             )
             .values(sla_breached_at=at)
         )
-        return bool(getattr(result, "rowcount", 0))
+        marked = bool(getattr(result, "rowcount", 0))
+        if marked:
+            await self.add_history(
+                session, ticket_id=ticket_id, kind=TicketHistoryKind.SLA_BREACHED,
+                changed_at=at, sla_deadline=observed_deadline, sla_outcome="breached",
+            )
+        return marked
 
     async def list_overdue_sla(
         self, session: AsyncSession, now: datetime
@@ -179,6 +220,94 @@ class TicketRepository:
         )
         return list(rows)
 
+    @staticmethod
+    def queue_groups(operator_id: uuid.UUID) -> dict[str, ColumnElement[bool]]:
+        working = and_(
+            Ticket.assignee_id == operator_id,
+            Ticket.status.in_((TicketStatus.NEW, TicketStatus.OPEN)),
+        )
+        waiting = and_(
+            Ticket.assignee_id == operator_id, Ticket.status == TicketStatus.PENDING_USER
+        )
+        invited = and_(
+            or_(Ticket.assignee_id.is_(None), Ticket.assignee_id != operator_id),
+            exists(select(DialogParticipant.id).where(
+                DialogParticipant.conversation_id == Ticket.conversation_id,
+                DialogParticipant.operator_id == operator_id,
+                DialogParticipant.left_at.is_(None),
+            )),
+        )
+        unassigned = and_(
+            Ticket.assignee_id.is_(None), Ticket.status != TicketStatus.AI_PROCESSING
+        )
+        ai = Ticket.status == TicketStatus.AI_PROCESSING
+        return {
+            "working": working,
+            "waiting": waiting,
+            "invited": invited,
+            "unassigned": unassigned,
+            "ai": ai,
+            "mine": or_(working, waiting),
+            "mine_all": or_(working, waiting, invited),
+            "queue": or_(unassigned, ai),
+        }
+
+    async def queue_page(
+        self,
+        session: AsyncSession,
+        *,
+        operator_id: uuid.UUID,
+        tab: str = "mine",
+        group: str = "all",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[Ticket], dict[str, int], bool]:
+        allowed = {"mine": {"all", "working", "waiting", "invited"},
+                   "queue": {"all", "unassigned", "ai"}}
+        if tab not in allowed or group not in allowed[tab]:
+            raise ValueError("Bad queue group")
+        if not 1 <= limit <= 100 or offset < 0:
+            raise ValueError("Bad queue page")
+        groups = self.queue_groups(operator_id)
+        active = Ticket.status.not_in((TicketStatus.RESOLVED, TicketStatus.CLOSED))
+        counts = (await session.execute(
+            select(*(func.count().filter(groups[name]).label(name)
+                     for name in ("working", "waiting", "invited", "unassigned", "ai")))
+            .select_from(Ticket).where(active)
+        )).one()._mapping
+        key = ("mine_all" if tab == "mine" else "queue") if group == "all" else group
+        if tab == "mine" and group != "invited":
+            rank = case((groups["mine"], 0), else_=1)
+            order = (
+                rank,
+                desc(case(
+                    (groups["mine"], func.coalesce(Ticket.assigned_at, Ticket.created_at)),
+                    else_=Conversation.updated_at,
+                )),
+                desc(Ticket.created_at), desc(Ticket.id),
+            )
+        else:
+            rank = case((groups["unassigned"], 0), else_=1)
+            order = (rank, desc(Conversation.updated_at), desc(Ticket.created_at), desc(Ticket.id))
+        stmt = (
+            select(Ticket)
+            .join(Conversation, Conversation.id == Ticket.conversation_id)
+            .where(active, groups[key])
+            .order_by(*order)
+            .limit(limit + 1).offset(offset)
+        )
+        rows = list((await session.scalars(stmt)).all())
+        totals = {key: int(value) for key, value in counts.items()}
+        totals["mine"] = totals["working"] + totals["waiting"]
+        totals["mine_all"] = totals["mine"] + totals["invited"]
+        totals["queue"] = totals["unassigned"] + totals["ai"]
+        return rows[:limit], totals, len(rows) > limit
+
+    async def queue_unread_counts(
+        self, session: AsyncSession, conversation_ids: list[uuid.UUID]
+    ) -> dict[uuid.UUID, int]:
+        return await MessageRepository().unread_counts(session, conversation_ids)
+
     async def list_filtered(
         self,
         session: AsyncSession,
@@ -191,6 +320,8 @@ class TicketRepository:
         created_from: datetime | None = None,
         created_to: datetime | None = None,
         user_query: str | None = None,
+        user_id: uuid.UUID | None = None,
+        exclude_ticket_id: uuid.UUID | None = None,
         ticket_query: str | None = None,
         text_query: str | None = None,
         limit: int = 50,
@@ -205,10 +336,14 @@ class TicketRepository:
         stmt = (
             select(Ticket)
             .join(Conversation, Conversation.id == Ticket.conversation_id)
-            .order_by(desc(Conversation.updated_at), desc(Ticket.created_at))
+            .order_by(desc(Conversation.updated_at), desc(Ticket.created_at), desc(Ticket.id))
             .limit(limit)
             .offset(offset)
         )
+        if user_id is not None:
+            stmt = stmt.where(Ticket.user_id == user_id)
+        if exclude_ticket_id is not None:
+            stmt = stmt.where(Ticket.id != exclude_ticket_id)
         if status is not None:
             stmt = stmt.where(Ticket.status == status)
         if assignee_id is not None:
@@ -240,6 +375,10 @@ class TicketRepository:
                     or_(
                         Ticket.user_id.in_(identity_ids),
                         func.lower(User.display_name).like(pattern),
+                        func.lower(User.email).like(pattern),
+                        func.lower(User.ad_info["full_name"].astext).like(pattern),
+                        func.lower(User.ad_info["login"].astext).like(pattern),
+                        func.lower(User.ad_info["email"].astext).like(pattern),
                     )
                 )
         if ticket_query:
@@ -286,10 +425,15 @@ class TicketRepository:
         ticket - assignment itself is a plain write, no version bump."""
         result = await session.execute(
             update(Ticket)
-            .where(Ticket.id == ticket_id)
-            .values(assignee_id=assignee_id)
+            .where(Ticket.id == ticket_id, Ticket.assignee_id.is_distinct_from(assignee_id))
+            .values(
+                assignee_id=assignee_id,
+                assigned_at=func.clock_timestamp() if assignee_id is not None else None,
+            )
         )
-        if not result.rowcount:  # type: ignore[attr-defined]
+        if not result.rowcount and await session.scalar(  # type: ignore[attr-defined]
+            select(Ticket.id).where(Ticket.id == ticket_id)
+        ) is None:
             raise StateConflict(f"Ticket {ticket_id} disappeared")
 
     async def set_pending_assignee(

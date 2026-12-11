@@ -4,6 +4,8 @@ The bot API contract is PROPOSED: POST {base}/internal/v1/tag/messages.
 httpx MockTransport stands in for the network; no real HTTP.
 """
 
+import json
+
 import httpx
 import pytest
 
@@ -15,6 +17,11 @@ from app.integrations.tag.bot_client import (
 from app.integrations.tag.dispatch import RoutingOutboxHandler
 from app.models import OutboxEvent
 from app.services.outbox import LoggingOutboxHandler
+
+
+@pytest.fixture(autouse=True)
+def clean_tables_between_tests():
+    yield
 
 
 def client_with(handler) -> TagBotClient:
@@ -121,3 +128,30 @@ async def test_dispatcher_falls_back_for_internal_events(anyio_backend: str) -> 
     await handler(event("message.user_received"))
     assert bot.calls == []
     assert fallback.calls == ["message.user_received"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("text,count", [("text only", 0), ("", 2), ("all files", 3)])
+async def test_relay_retry_preserves_all_files_text_and_message_key(text: str, count: int) -> None:
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(503 if len(seen) == 1 else 200)
+
+    payload = {
+        "message_id": "stable-message", "conversation_id": "conversation", "text": text,
+        "attachments": [
+            {"id": f"file-{index}", "file_name": "same.png",
+             "download_url": f"https://hub.example.test/files/{index}"}
+            for index in range(count)
+        ],
+    }
+    bot = client_with(handler)
+    try:
+        with pytest.raises(TagDeliveryRejected):
+            await bot.send_message(payload)
+        await bot.send_message(payload)
+    finally:
+        await bot.aclose()
+    assert seen == [payload, payload]

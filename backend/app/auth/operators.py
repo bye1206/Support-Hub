@@ -52,9 +52,13 @@ async def _operator_from_session(request: Request, token: str) -> Operator | Non
     sessions = OperatorSessions(deps.redis, settings.auth_session_ttl_seconds)
     try:
         record = await sessions.resolve(token)
-    except Exception:  # noqa: BLE001 - Redis trouble: fall through to 401
+    except Exception as exc:  # noqa: BLE001 - Redis trouble is not a logged-out operator
         logger.warning("Session lookup failed (redis unavailable?)")
-        return None
+        raise ApiError(
+            code="SESSION_STORE_UNAVAILABLE",
+            message="Session store is temporarily unavailable",
+            status_code=503,
+        ) from exc
     if record is None:
         return None
     from app.infra.db import DatabaseClient

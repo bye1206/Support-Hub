@@ -9,7 +9,7 @@ import enum
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, String
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -20,11 +20,25 @@ class TicketHistoryKind(enum.StrEnum):
     STATUS = "status"
     SLA_BREACHED = "sla_breached"
     SLA_MET = "sla_met"
+    SLA_ARMED = "sla_armed"
+    SLA_STOPPED = "sla_stopped"
+    SLA_REPLY = "sla_reply"
 
 
 class TicketStatusHistory(UuidPkMixin, Base):
     __tablename__ = "ticket_status_history"
-    __table_args__ = (Index("ix_ticket_history_ticket", "ticket_id"),)
+    __table_args__ = (
+        Index("ix_ticket_history_ticket", "ticket_id"),
+        CheckConstraint(
+            "kind IN ('status', 'sla_breached', 'sla_met', "
+            "'sla_armed', 'sla_stopped', 'sla_reply')",
+            name="ck_ticket_history_kind",
+        ),
+        CheckConstraint(
+            "sla_outcome IN ('armed', 'stopped', 'on_time', 'late', 'breached')",
+            name="ck_ticket_history_sla_outcome",
+        ),
+    )
 
     ticket_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -41,3 +55,5 @@ class TicketStatusHistory(UuidPkMixin, Base):
     changed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
+    sla_deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    sla_outcome: Mapped[str | None] = mapped_column(String(20))

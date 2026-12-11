@@ -14,13 +14,24 @@ from app.models.conversation import (
     SessionStatus,
 )
 from app.models.dialog_participant import DialogParticipant
-from app.models.kb_article import KbArticle, KbAttachment
+from app.models.dialog_participation_period import DialogParticipationPeriod
+from app.models.file_deletion import FileDeletion
+from app.models.helped_offer import HelpedOffer
+from app.models.kb_article import (
+    KbArticle,
+    KbArticleLink,
+    KbArticleLock,
+    KbArticleVersion,
+    KbAttachment,
+    KbFolder,
+)
 from app.models.message import (
     Message,
     MessageAuthorType,
     MessageDeliveryState,
 )
 from app.models.note import InternalNote
+from app.models.notification import Notification, NotificationRecipientState
 from app.models.operator import Operator, OperatorRole, PresenceStatus
 from app.models.operator_presence import OperatorPresenceLog
 from app.models.outbox import (
@@ -31,9 +42,11 @@ from app.models.outbox import (
 )
 from app.models.tag import Tag, TicketTag
 from app.models.ticket import Ticket, TicketStatus
+from app.models.ticket_completion_snapshot import TicketCompletionSnapshot
 from app.models.ticket_history import TicketHistoryKind, TicketStatusHistory
 from app.models.ticket_rating import TicketRating
 from app.models.user import CorporateAccount, User, UserIdentity
+from app.models.user_interaction_rating import UserInteractionRating
 
 __all__ = [
     "AiHandoff",
@@ -48,16 +61,26 @@ __all__ = [
     "CorporateAccount",
     "DialogMode",
     "DialogParticipant",
+    "DialogParticipationPeriod",
+    "TicketCompletionSnapshot",
+    "FileDeletion",
     "HandoffReason",
+    "HelpedOffer",
     "IntegrationEvent",
     "IntegrationEventStatus",
     "InternalNote",
     "KbArticle",
+    "KbArticleLink",
+    "KbArticleLock",
+    "KbArticleVersion",
     "KbAttachment",
+    "KbFolder",
     "Message",
     "MessageAttachment",
     "MessageAuthorType",
     "MessageDeliveryState",
+    "Notification",
+    "NotificationRecipientState",
     "Operator",
     "OperatorRole",
     "OperatorPresenceLog",
@@ -75,4 +98,5 @@ __all__ = [
     "TicketTag",
     "User",
     "UserIdentity",
+    "UserInteractionRating",
 ]

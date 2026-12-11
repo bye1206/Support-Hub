@@ -16,6 +16,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Header, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.ldap import (
     LdapAuthenticator,
@@ -39,6 +40,14 @@ from app.repositories.operators import OperatorRepository
 from app.repositories.ratings import TicketRatingRepository
 from app.services._tx import unit_of_work
 from app.services.audit import AuditService
+from app.services.operator_presence_guard import (
+    PREFIX,
+    activate,
+    activity,
+    overdue,
+    state,
+    transition_offline,
+)
 from app.services.tickets import TicketService
 
 logger = logging.getLogger(__name__)
@@ -58,6 +67,10 @@ def _role_rank(role: OperatorRole) -> int:
 
 class PresenceIn(BaseModel):
     status: str = Field(pattern="^(ACTIVE|LUNCH|BREAK|OFFLINE)$")
+
+
+class ActivityIn(BaseModel):
+    activity: bool = False
 
 
 def _basic_credentials(authorization: str | None) -> tuple[str, str]:
@@ -166,33 +179,38 @@ async def create_session(
     )
     async with deps.db.session_factory() as session:
         async with unit_of_work(session):
-            operator = await OperatorRepository().get_or_create_by_email(
-                session,
-                email=identity.email,
-                display_name=identity.display_name,
+            repository = OperatorRepository()
+            is_new = await repository.get_by_email(session, identity.email) is None
+            operator = await repository.get_or_create_by_email(
+                session, email=identity.email, display_name=identity.display_name,
             )
-            if _role_rank(role) > _role_rank(operator.role):
-                operator.role = role
-            if identity.display_name and operator.display_name != identity.display_name:
-                operator.display_name = identity.display_name
-            # Owner (2026-11-20): the operator must not be thrown into the
-            # auto-routing pool the second he signs in — every login starts
-            # OFFLINE; he goes ACTIVE (and starts receiving chats) himself.
-            await OperatorRepository().set_presence(
-                session, operator.id, status=PresenceStatus.OFFLINE
-            )
-            await AuditService().log(
-                session,
-                actor_type=AuditActorType.OPERATOR,
-                action="operator.signed_in",
-                entity_type="operator",
-                entity_id=operator.id,
-                actor_id=operator.id,
-                details={"source": identity.source, "role": str(operator.role)},
-            )
-
-    sessions = OperatorSessions(deps.redis, settings.auth_session_ttl_seconds)
-    token = await sessions.create(operator)
+    async with deps.redis.lock(PREFIX + str(operator.id) + ":lock"):
+        async with deps.db.session_factory() as session:
+            async with unit_of_work(session):
+                current = await session.scalar(
+                    select(Operator).where(Operator.id == operator.id).with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if current is None:
+                    raise ApiError(
+                        code="OPERATOR_UNAUTHORIZED", message="Unknown operator", status_code=401
+                    )
+                if _role_rank(role) > _role_rank(current.role):
+                    current.role = role
+                if identity.display_name and current.display_name != identity.display_name:
+                    current.display_name = identity.display_name
+                if is_new or current.presence_status != PresenceStatus.ACTIVE:
+                    await OperatorRepository().set_presence(
+                        session, current.id, status=PresenceStatus.OFFLINE
+                    )
+                await AuditService().log(
+                    session, actor_type=AuditActorType.OPERATOR, action="operator.signed_in",
+                    entity_type="operator", entity_id=current.id, actor_id=current.id,
+                    details={"source": identity.source, "role": str(current.role)},
+                )
+        sessions = OperatorSessions(deps.redis, settings.auth_session_ttl_seconds)
+        token = await sessions.create(current)
+    operator = current
     return {
         "session_token": token,
         "operator": {
@@ -228,25 +246,88 @@ async def logout(
             message="Invalid or expired session",
             status_code=401,
         )
-    await operator_sessions.revoke(token)
-    async with deps.db.session_factory() as session:
-        async with unit_of_work(session):
-            await OperatorRepository().set_presence(
-                session, record.operator_id, status=PresenceStatus.OFFLINE
-            )
-            # Owner rule: signing out releases active chats to the queue.
-            await TicketService().release_operator_tickets(
-                session, record.operator_id
-            )
-            await AuditService().log(
-                session,
-                actor_type=AuditActorType.OPERATOR,
-                action="operator.signed_out",
-                entity_type="operator",
-                entity_id=record.operator_id,
-                actor_id=record.operator_id,
-            )
+    async with deps.redis.lock(PREFIX + str(record.operator_id) + ":lock"):
+        if await operator_sessions.resolve(token) is None:
+            raise ApiError(code="OPERATOR_UNAUTHORIZED", message="Invalid session", status_code=401)
+        other_count = await operator_sessions.other_count(record.operator_id, token)
+        await operator_sessions.revoke(token)
+        async with deps.db.session_factory() as session:
+            async with unit_of_work(session):
+                operator = await session.scalar(
+                    select(Operator).where(Operator.id == record.operator_id).with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if operator is not None and other_count == 0:
+                    await apply_presence(session, operator, PresenceStatus.OFFLINE)
+                await AuditService().log(
+                    session, actor_type=AuditActorType.OPERATOR,
+                    action="operator.signed_out", entity_type="operator",
+                    entity_id=record.operator_id, actor_id=record.operator_id,
+                )
+    await publish_presence_changed(deps)
     return {"ok": True}
+
+
+async def _validate_locked_token(deps: Any, operator_id: Any, authorization: str | None) -> str:
+    token = authorization.removeprefix("Bearer ").strip() if authorization else ""
+    settings = get_settings()
+    if not token:
+        raise ApiError(code="OPERATOR_UNAUTHORIZED", message="Session required", status_code=401)
+    record = await OperatorSessions(deps.redis, settings.auth_session_ttl_seconds).resolve(token)
+    if record is not None and record.operator_id == operator_id:
+        return token
+    if (
+        not settings.ldap_enabled and not settings.keycloak_issuer_url
+        and hmac.compare_digest(token, settings.operator_dev_token)
+    ):
+        return token
+    raise ApiError(code="OPERATOR_UNAUTHORIZED", message="Session required", status_code=401)
+
+
+@router.post("/auth/activity")
+async def record_activity(
+    payload: ActivityIn,
+    request: Request,
+    operator: Annotated[Operator, Depends(require_operator)],
+    authorization: Annotated[str | None, Header()] = None,
+) -> dict[str, Any]:
+    deps = request.app.state.deps
+    async with deps.redis.lock(PREFIX + str(operator.id) + ":lock"):
+        await _validate_locked_token(deps, operator.id, authorization)
+        expired = False
+        async with deps.db.session_factory() as session:
+            async with unit_of_work(session):
+                current = await session.scalar(
+                    select(Operator).where(Operator.id == operator.id).with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if current is None or not current.is_active:
+                    raise ApiError(
+                        code="OPERATOR_UNAUTHORIZED", message="Unknown operator", status_code=401
+                    )
+                if current.presence_status == PresenceStatus.ACTIVE:
+                    last, disconnected, count, now = await state(deps.redis, operator.id, "read")
+                    reason = overdue(last, disconnected, count, now)
+                    if reason is not None:
+                        await transition_offline(session, deps.redis, current, reason)
+                        expired = True
+                    elif not last:
+                        try:
+                            await activate(deps.redis, operator.id, only_if_missing=True)
+                        except RuntimeError as exc:
+                            raise ApiError(
+                                code="PRESENCE_UNAVAILABLE", message="Presence guard unavailable",
+                                status_code=503,
+                            ) from exc
+                if not expired:
+                    result = await activity(deps.redis, current, deliberate=payload.activity)
+        if expired:
+            await publish_presence_changed(deps)
+            raise ApiError(
+                code="OPERATOR_UNAUTHORIZED", message="Session expired due to inactivity",
+                status_code=401,
+            )
+        return result
 
 
 @router.post("/presence")
@@ -254,55 +335,99 @@ async def update_presence(
     payload: PresenceIn,
     operator: Annotated[Operator, Depends(require_operator)],
     request: Request,
+    authorization: Annotated[str | None, Header()] = None,
 ) -> dict[str, str]:
     """Switch the operator's own status (ACTIVE/LUNCH/BREAK/OFFLINE).
 
     Owner rule: leaving ACTIVE releases the operator's active chats back to
     the queue (HIGH priority, auto-routed to free operators)."""
     deps = request.app.state.deps
-    async with deps.db.session_factory() as session:
-        async with unit_of_work(session):
-            was_active = operator.presence_status == PresenceStatus.ACTIVE
-            became_active = payload.status == "ACTIVE" and not was_active
-            # Owner request (2026-11-20): write the finished interval into
-            # the presence log so the stats card can sum ACTIVE/LUNCH/BREAK.
-            session.add(
-                OperatorPresenceLog(
-                    operator_id=operator.id,
-                    status=str(operator.presence_status),
-                    started_at=operator.presence_since,
-                    ended_at=datetime.now(UTC),
+    async with deps.redis.lock(PREFIX + str(operator.id) + ":lock"):
+        await _validate_locked_token(deps, operator.id, authorization)
+        expired = False
+        async with deps.db.session_factory() as session:
+            async with unit_of_work(session):
+                current = await session.scalar(
+                    select(Operator).where(Operator.id == operator.id).with_for_update()
+                    .execution_options(populate_existing=True)
                 )
-            )
-            await OperatorRepository().set_presence(
-                session, operator.id, status=PresenceStatus(payload.status)
-            )
-            await AuditService().log(
-                session,
-                actor_type=AuditActorType.OPERATOR,
-                action="operator.presence_changed",
-                entity_type="operator",
-                entity_id=operator.id,
-                actor_id=operator.id,
-                details={"to": payload.status},
-            )
-            if was_active and payload.status != "ACTIVE":
-                await TicketService().release_operator_tickets(session, operator.id)
-            elif became_active:
-                # Owner bug report (2026-11-23): with every operator offline
-                # a new chat lands unassigned and stays there when the only
-                # operator goes ACTIVE. Going active now sweeps the queue.
-                routed = await TicketService().route_unassigned(session)
-                if routed:
-                    logger.info(
-                        "Presence ACTIVE sweep: routed %s unassigned ticket(s)",
-                        routed,
+                if current is None:
+                    raise ApiError(
+                        code="OPERATOR_UNAUTHORIZED", message="Unknown operator", status_code=401
                     )
+                if current.presence_status == PresenceStatus.ACTIVE:
+                    last, disconnected, count, now = await state(deps.redis, operator.id, "read")
+                    reason = overdue(last, disconnected, count, now)
+                    if reason:
+                        await transition_offline(session, deps.redis, current, reason)
+                        expired = True
+                    elif not last:
+                        try:
+                            await activate(deps.redis, operator.id, only_if_missing=True)
+                        except RuntimeError as exc:
+                            raise ApiError(
+                                code="PRESENCE_UNAVAILABLE", message="Presence guard unavailable",
+                                status_code=503,
+                            ) from exc
+                if not expired:
+                    await AuditService().log(
+                        session, actor_type=AuditActorType.OPERATOR,
+                        action="operator.presence_changed", entity_type="operator",
+                        entity_id=operator.id, actor_id=operator.id,
+                        details={"to": payload.status},
+                    )
+                    was_active = current.presence_status == PresenceStatus.ACTIVE
+                    await apply_presence(session, current, PresenceStatus(payload.status))
+                    if payload.status == "ACTIVE" and not was_active:
+                        await activate(deps.redis, operator.id)
+        await publish_presence_changed(deps)
+        if expired:
+            raise ApiError(
+                code="OPERATOR_UNAUTHORIZED", message="Session expired due to inactivity",
+                status_code=401,
+            )
+    return {"status": payload.status}
+
+
+async def apply_presence(
+    session: AsyncSession, operator: Operator, status: PresenceStatus
+) -> None:
+    """Switch presence inside the caller's transaction (own or admin change).
+
+    Owner rule: leaving ACTIVE releases the operator's active chats back to
+    the queue (HIGH priority, auto-routed to free operators)."""
+    was_active = operator.presence_status == PresenceStatus.ACTIVE
+    became_active = status == PresenceStatus.ACTIVE and not was_active
+    # Owner request (2026-11-20): write the finished interval into
+    # the presence log so the stats card can sum ACTIVE/LUNCH/BREAK.
+    session.add(
+        OperatorPresenceLog(
+            operator_id=operator.id,
+            status=str(operator.presence_status),
+            started_at=operator.presence_since,
+            ended_at=datetime.now(UTC),
+        )
+    )
+    await OperatorRepository().set_presence(session, operator.id, status=status)
+    if was_active and status != PresenceStatus.ACTIVE:
+        await TicketService().release_operator_tickets(session, operator.id)
+    elif became_active:
+        # Owner bug report (2026-11-23): with every operator offline
+        # a new chat lands unassigned and stays there when the only
+        # operator goes ACTIVE. Going active now sweeps the queue.
+        routed = await TicketService().route_unassigned(session)
+        if routed:
+            logger.info(
+                "Presence ACTIVE sweep: routed %s unassigned ticket(s)",
+                routed,
+            )
+
+
+async def publish_presence_changed(deps: Any) -> None:
     try:
         await deps.redis.publish_event(json.dumps({"type": "tickets.changed"}))
     except Exception:  # noqa: BLE001 - redis trouble must not break the API
         pass
-    return {"status": payload.status}
 
 
 @router.get("/team")

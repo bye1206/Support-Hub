@@ -43,7 +43,12 @@ class AttachmentRepository:
         rows = await session.scalars(
             select(MessageAttachment)
             .where(MessageAttachment.conversation_id == conversation_id)
-            .order_by(MessageAttachment.created_at)
+            .order_by(
+                MessageAttachment.message_id,
+                MessageAttachment.position,
+                MessageAttachment.created_at,
+                MessageAttachment.id,
+            )
         )
         return list(rows)
 
@@ -56,9 +61,19 @@ class AttachmentRepository:
         message_id: uuid.UUID,
     ) -> list[MessageAttachment]:
         """Attach pending uploads (message_id IS NULL) to a message."""
+        if len(set(attachment_ids)) != len(attachment_ids):
+            raise ValueError("Duplicate attachment IDs")
+        rows = await session.scalars(
+            select(MessageAttachment)
+            .where(MessageAttachment.id.in_(attachment_ids))
+            .order_by(MessageAttachment.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        by_id = {attachment.id: attachment for attachment in rows}
         linked: list[MessageAttachment] = []
         for attachment_id in attachment_ids:
-            attachment = await self.get(session, attachment_id)
+            attachment = by_id.get(attachment_id)
             if (
                 attachment is None
                 or attachment.conversation_id != conversation_id
@@ -67,16 +82,22 @@ class AttachmentRepository:
                 raise ValueError(
                     f"Attachment {attachment_id} is not pending in this conversation"
                 )
-            attachment.message_id = message_id
             linked.append(attachment)
+        for position, attachment in enumerate(linked):
+            attachment.message_id = message_id
+            attachment.position = position
         return linked
 
     async def for_message(
         self, session: AsyncSession, message_id: uuid.UUID
     ) -> list[MessageAttachment]:
         rows = await session.scalars(
-            select(MessageAttachment).where(
-                MessageAttachment.message_id == message_id
+            select(MessageAttachment)
+            .where(MessageAttachment.message_id == message_id)
+            .order_by(
+                MessageAttachment.position,
+                MessageAttachment.created_at,
+                MessageAttachment.id,
             )
         )
         return list(rows)
